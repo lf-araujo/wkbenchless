@@ -167,9 +167,11 @@ next to the binary: ~nimble bundle -- /path/to/zig~ (see
 The editor exposes a loopback control socket (127.0.0.1, token-authenticated)
 that drives a running instance — handy for scripts and for agents in the
 embedded terminal. It's built into the binary, so ~wkbenchless ctl <verb>~
-is all you need; the shipped release is a single binary. (~wkbctl~ is an
-optional convenience — symlink it to ~wkbenchless~; the examples below work
-with either name.) Works on Linux/macOS/Windows.
+is all you need; the shipped release is a single binary. Inside the editor's
+own terminals ~wkbctl~ works too: the editor puts a ~wkbctl~ symlink to itself
+first on their PATH (in ~~/.cache/wkbenchless/bin~). Elsewhere, and on
+Windows, use ~wkbenchless ctl~; the examples below work with either name.
+Works on Linux/macOS/Windows.
 
 #+begin_src sh
 wkbctl buffer                          # print the current buffer

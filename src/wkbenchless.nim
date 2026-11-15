@@ -17,6 +17,8 @@ macro importConfig(path: static string): untyped =
 when wkbUserConfig.len > 0: importConfig(wkbUserConfig)
 else: import wkbconfig
 import wkbextensions
+import wkbagent           # agent verbs: symbols, find-symbol, check, build, nim-run ...
+import wkbpkg             # package manager: channels, package-install / -remove / ...
 when defined(wkbVmConfig): import wkbvmconfig
 import wkbdesktop
 import wkbpty
@@ -59,7 +61,10 @@ proc layoutSrcStr(sessionH, rightW, objectsH: int): string =   # 4-quadrant src 
   "  (status (lines 1)))"
 
 const dividerNames = ["divH1", "divH2", "divV", "divS"]
-const welcomeOrg = staticRead("../examples/welcome.org")
+const welcomePath = currentSourcePath().parentDir & "/../examples/welcome.org"
+const welcomeOrg =             # a nimble install has no examples/: a short stand-in
+  when fileExists(welcomePath): staticRead(welcomePath)
+  else: "#+title: wkbenchless\n\nM-x (Alt-x) lists every command; C-x C-f opens a file.\n"
 
 proc langIdOf(ext: string): string =
   ## The LSP languageId for a file extension ("" = none).
@@ -301,7 +306,7 @@ proc drawPaletteIcon(app: App; id, label: string; r: Rect; c: Color) =
     elif s.startsWith("caption:"): drawPictureIcon(r, c)
     else: drawHeadingIcon(r, c)
   of pmExport: drawExportIcon(r, c)
-  of pmPrompt, pmDagPending: drawChevronIcon(r, c)
+  of pmPrompt, pmPicker: drawChevronIcon(r, c)
 
 proc drawPalette(app: App; area: Rect; lineH: int) =
   let boxW = min(area.w - 60, 900)
@@ -323,7 +328,8 @@ proc drawPalette(app: App; area: Rect; lineH: int) =
     of pmExport: "export: "
     of pmHistory: "history: "
     of pmPrompt: app.palettePrompt
-    of pmDagPending: "pending: "
+    of pmPicker:
+      (if gActivePicker in gPickers: gPickers[gActivePicker].prompt else: "") & ": "
   # Scroll the visible window so the selection stays in view.
   var top = 0
   if app.paletteSel >= maxRows: top = app.paletteSel - maxRows + 1
@@ -564,10 +570,10 @@ proc paletteAccept(app: var App) =
       app.paletteActive = false
       saveBufferAs(app, id)
   of pmPrompt: discard # unreachable: handled by the early return above
-  of pmDagPending:
+  of pmPicker:
     app.paletteActive = false
-    if gDagPendingAccept != nil:
-      gDagPendingAccept(app, id)
+    if gActivePicker in gPickers and gPickers[gActivePicker].accept != nil:
+      gPickers[gActivePicker].accept(app, id)
 
 proc handlePalette(app: var App; e: Event) =
   if e.kind == KeyDownEvent:
@@ -896,7 +902,9 @@ proc main() =
 
   configure(app)            # user config (wkbconfig.nim) -- full-typed, no ABI
   app.ed.imageDefaultWidth = gInlineImageWidth   # config may set gInlineImageWidth
-  loadExtensions(app)       # extensions/*.nim, each with proc extend*(app)
+  registerAgentTools(app)   # core agent verbs (before packages, so one can override)
+  registerPackageCommands(app)   # package-install / -remove / -upgrade / -list ...
+  loadExtensions(app)       # packages + loose extensions, each with proc extend*(app)
   when defined(wkbVmConfig): vmConfigStartup(app)   # config.nims, in the VM
   setupExecPath()           # seed PATH from the login shell (+ config paths)
   app.applyOrgStartup()     # #+STARTUP: latexpreview/inlineimages -- AFTER PATH
@@ -1231,7 +1239,13 @@ proc main() =
         my += lineH + 6
 
     # Toolbar / menu clicks -- run a command, toggle the menu, or dismiss it.
-    if e.kind == MouseDownEvent and e.button == LeftButton:
+    if e.kind == MouseDownEvent and e.button == LeftButton and
+       gStatusCircleClick != nil and not toolbarMenuOpen and
+       e.x >= gStatusCircleRect.x and e.x < gStatusCircleRect.x + gStatusCircleRect.w and
+       e.y >= gStatusCircleRect.y and e.y < gStatusCircleRect.y + gStatusCircleRect.h:
+      gStatusCircleClick(app)
+      consumed = true
+    if e.kind == MouseDownEvent and e.button == LeftButton and not consumed:
       var chromeHit = false
       if toolbarMenuOpen:
         chromeHit = true                    # any click resolves the open menu
@@ -1677,6 +1691,8 @@ proc main() =
         let circleColor = gStatusCircle
         let cx = sr.x + sr.w - circleGap - circleR
         let cy = ty + uiLineH div 2
+        gStatusCircleRect = rect(cx - circleR - 2, cy - circleR - 2,
+                                 circleR * 2 + 5, circleR * 2 + 5)
         for dy in -circleR .. circleR:
           let dx = sqrt(float(circleR*circleR - dy*dy)).int
           fillRect(rect(cx - dx, cy + dy, dx * 2, 1), circleColor)

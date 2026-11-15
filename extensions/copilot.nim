@@ -161,6 +161,9 @@ proc extend*(app: var App) =
   # Let a COPILOT_LANGUAGE_SERVER / WKB_COPILOT_CMD env override the binary path.
   let envCmd = getEnv("WKB_COPILOT_CMD", getEnv("COPILOT_LANGUAGE_SERVER"))
   if envCmd.len > 0: gCopilotCmd = envCmd
+  # The language server the Emacs copilot package installs, when it is there.
+  if dirExists(expandTilde("~/.emacs.d/.cache/copilot/bin")):
+    addExecPath("~/.emacs.d/.cache/copilot/bin")
   defcommand("copilot-login", "Copilot: sign in (device code)", copilotLogin)
   defcommand("copilot-status", "Copilot: check auth status", copilotStatus)
   defcommand("copilot-signout", "Copilot: sign out", copilotSignout)

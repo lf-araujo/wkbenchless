@@ -112,8 +112,6 @@ jobs:
           if [ -n "${{ matrix.config.exe }}" ]; then GUI="--app:gui --passL:-static"; fi
           nim c -d:release --hints:off $GUI \
             -o:wkbenchless${{ matrix.config.exe }} src/wkbenchless.nim
-          nim c -d:release --hints:off \
-            -o:wkbctl${{ matrix.config.exe }} src/wkbctl.nim
 
       # Unit tests. Each skips what needs a tool the runner lacks (R, pandoc,
       # bash). Windows runs the ones that need no POSIX shell; the session

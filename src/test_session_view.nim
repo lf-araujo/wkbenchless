@@ -29,26 +29,26 @@ block:
   var p = viewPty()
   p.showOutput("> ")                      # a prompt arrives alone: shown
   doAssert p.screenText == ">", p.screenText
-  p.showOutput(".nimacs_run(\"/tmp/x.src\",\"N1\")\r\n")   # ...then its echo
+  p.showOutput(".wkbdrv_run(\"/tmp/x.src\",\"N1\")\r\n")   # ...then its echo
   doAssert p.screenText == "", "the prompt goes with the run call's echo: " & p.screenText
-  p.showOutput("__NIMACS_BOR__ N1 \r\n[1] 42\r\n\r\n__NIMACS_")
+  p.showOutput("__WKBDRV_BOR__ N1 \r\n[1] 42\r\n\r\n__WKBDRV_")
   p.showOutput("END__ N1 \r\n> ")         # a marker split across reads
-  doAssert "nimacs" notin p.screenText.toLowerAscii, p.screenText
+  doAssert "wkbdrv" notin p.screenText.toLowerAscii, p.screenText
   doAssert p.screenText == "[1] 42\n\n>", p.screenText
   echo "filter ok"
 
 block:                                    # an echo long enough to wrap
   var p = viewPty(cols = 20)
-  p.showOutput("out\r\n> .nim")
-  p.showOutput("acs_run(\"/a/very/long/path/to/a/file.src\",\"N7\")\r\n")
+  p.showOutput("out\r\n> .wkb")
+  p.showOutput("drv_run(\"/a/very/long/path/to/a/file.src\",\"N7\")\r\n")
   doAssert p.screenText == "out", p.screenText
   echo "wrapped echo ok"
 
 block:                                    # a terminal is never filtered
   var t = notRunningPty()
   t.vt = newVTerm(24, 80, color(0, 0, 0), color(255, 255, 255))
-  t.showOutput("grep nimacs file\r\n")
-  doAssert "grep nimacs file" in t.screenText
+  t.showOutput("grep wkbdrv file\r\n")
+  doAssert "grep wkbdrv file" in t.screenText
   echo "terminal unfiltered ok"
 
 # -- real sessions --------------------------------------------------------------
@@ -76,8 +76,8 @@ proc checkSession(spec: ReplSpec; code, want, name: string) =
   doAssert j.state == jsDone and want in j.output, name & ": " & j.output
   let scr = s.pty.screenText
   doAssert want in scr, name & " output not on screen:\n" & scr
-  doAssert "nimacs" notin scr.toLowerAscii, name & " driver lines on screen:\n" & scr
-  doAssert "nimacs" in s.pty.outbuf.toLowerAscii, name & ": outbuf keeps the raw log"
+  doAssert "wkbdrv" notin scr.toLowerAscii, name & " driver lines on screen:\n" & scr
+  doAssert "wkbdrv" in s.pty.outbuf.toLowerAscii, name & ": outbuf keeps the raw log"
   closeSession(s)
   echo name & " session view ok"
 

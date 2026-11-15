@@ -74,9 +74,6 @@ when hostOS == "linux":
         if d.extractFilename.startsWith("wkbenchless-"):
           unbusy(d / "wkbenchless")
 
-# The legacy GTK editor (src/nimacs.nim, owlkettle) is kept for history but is
-# no longer built by default; wkbenchless supersedes it.
-
 # -- macOS .app bundle -------------------------------------------------------
 # A bare Mach-O has no bundle identity for macOS to attach a permission prompt
 # to, so TCC silently denies access to File-Provider-backed folders (OneDrive,

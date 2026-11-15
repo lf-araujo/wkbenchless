@@ -41,8 +41,6 @@
 
 import wkbcore
 import wkbcrdt
-import dag_ledger
-import wkbdag
 import wkbtox
 import std/[net, json, selectors, strutils, os, tables, sequtils, times]
 from std/nativesockets import setBlocking
@@ -129,6 +127,43 @@ proc flushOut(p: var Peer) =
 proc sendLine(p: var Peer; j: JsonNode) =
   p.outbuf.add($j & "\n")
   p.flushOut()
+
+# -- channel API for other packages ---------------------------------------------
+# Other packages (the DAG ledger, ...) send their own message kinds over the
+# collab channel without collab knowing about them: register a handler for a
+# kind ("t" field), react to a peer joining, broadcast, and recolour the
+# status circle.
+type
+  CollabSend* = proc(j: JsonNode)
+  CollabHandler* = proc(app: var App; msg: JsonNode; isHost: bool;
+                        reply, relayOthers: CollabSend)
+    ## `reply` answers the sender; `relayOthers` (host only, else a no-op)
+    ## forwards to every other peer.
+  CollabJoinHandler* = proc(app: var App; send: CollabSend)
+    ## Host side: a guest finished its handshake; `send` reaches that guest.
+  CollabStatusHook* = proc(app: App; connected: bool; base: Color): Color
+    ## Given collab's own status colour, return the one to show.
+
+var gCollabHandlers: Table[string, CollabHandler]
+var gCollabJoinHandlers: seq[CollabJoinHandler]
+var gCollabStatusHooks: seq[CollabStatusHook]
+
+proc registerCollabHandler*(kind: string; h: CollabHandler) =
+  ## Handle incoming messages whose "t" is `kind`. Collab's own kinds win.
+  gCollabHandlers[kind] = h
+
+proc onPeerJoined*(h: CollabJoinHandler) = gCollabJoinHandlers.add h
+
+proc onCollabStatus*(h: CollabStatusHook) = gCollabStatusHooks.add h
+
+proc collabConnected*(): bool = session != nil
+
+proc collabBroadcast*(j: JsonNode) =
+  ## Host: send to every guest. Guest: send to the host. No session: dropped.
+  if session == nil: return
+  for fd, p in session.peers.mpairs:
+    p.sendLine(j)
+    if not session.isHost: break
 
 # -- buffer <-> doc glue -------------------------------------------------------
 proc findBuffer(app: App; path: string): int =
@@ -335,30 +370,9 @@ proc handleLine(app: var App; s: CollabSession; fd: int; line: string) =
       s.peers[fd] = p
       p.sendLine(%*{"t": "welcome", "site": p.site.int, "name": collabName()})
       s.sendSync(p, app.sessionName(s))
-      # auto-sync the DAG ledger to the new peer
-      if dagReady:
-        var papers = newJArray()
-        for pid, pp in ledger.papers:
-          papers.add %*{"id": pp.id, "title": pp.title,
-                        "authors": pp.authors, "fee": pp.fee,
-                        "citations": pp.citations.mapIt(
-                          %*{"paperId": it.paperId, "doi": it.doi})}
-        var balances = newJObject()
-        for id, bal in ledger.balances:
-          balances[id] = newJInt(bal)
-        var genesis = newJObject()
-        for doi, pid in ledger.genesisDoi:
-          genesis[doi] = newJString(pid)
-        p.sendLine(%*{"t": "dag-ledger",
-          "papers": papers, "balances": balances, "genesis": genesis,
-          "order": ledger.order.mapIt(newJString(it))})
-        # also send pending registrations so the peer can review them
-        for reg in ledger.pending:
-          p.sendLine(%*{"t": "dag-paper", "id": reg.paper.id,
-                        "title": reg.paper.title,
-                        "authors": reg.paper.authors,
-                        "citations": reg.paper.citations.mapIt(
-                          %*{"paperId": it.paperId, "doi": it.doi})})
+      for h in gCollabJoinHandlers:
+        h(app, proc(x: JsonNode) =
+          if s.peers.hasKey(fd): s.peers[fd].sendLine(x))
       app.msg = "collab: peer joined (site " & $p.site & ")"
   of "welcome":
     if not s.isHost:
@@ -467,100 +481,6 @@ proc handleLine(app: var App; s: CollabSession; fd: int; line: string) =
     if s.isHost:                       # relay to the other guests
       for ofd, p in s.peers.mpairs:
         if ofd != fd: p.sendLine(j)
-  of "dag-paper":
-    # a paper submitted for review -- add to the local pending list
-    if s.isHost:
-      for ofd, p in s.peers.mpairs:
-        if ofd != fd: p.sendLine(j)
-    # reconstruct the paper and add it to our pending list
-    try:
-      var cites: seq[Citation]
-      for c in j["citations"]:
-        cites.add Citation(paperId: c["paperId"].getStr(),
-                            doi: c["doi"].getStr())
-      let p = Paper(id: j["id"].getStr(),
-                    title: j["title"].getStr(),
-                    authors: j["authors"].mapIt(it.getStr()),
-                    citations: cites, fee: defaultFee)
-      if not ledger.isCommitted(p.id):
-        var already = false
-        for reg in ledger.pending:
-          if reg.paper.id == p.id: already = true; break
-        if not already:
-          ledger.pending.add Registration(paper: p)
-          app.msg = "dag: paper for review -- '" & p.title &
-                    "' -- wkbctl dag-review " & p.id[0 ..< 8] & " accept"
-    except CatchableError:
-      app.msg = "dag: malformed dag-paper message"
-  of "dag-review":
-    # a review response -- apply locally and relay
-    if s.isHost:
-      for ofd, p in s.peers.mpairs:
-        if ofd != fd: p.sendLine(j)
-    let pid = j["paperId"].getStr()
-    let reviewer = j["reviewer"].getStr()
-    let verdict = case j["verdict"].getStr()
-      of "rvAccept": rvAccept
-      of "rvReject": rvReject
-      of "rvSendBack": rvSendBack
-      of "rvAbstain": rvAbstain
-      else: rvAccept
-    try:
-      ledger.addReview(pid, Review(paperId: pid, reviewerId: reviewer,
-                                   verdict: verdict, comment: ""))
-      for i in 0 ..< ledger.pending.len:
-        if ledger.pending[i].paper.id == pid:
-          if ledger.readyToCommit(ledger.pending[i]):
-            var reg = ledger.pending[i]
-            ledger.commit(reg)
-            app.msg = "dag: committed '" & reg.paper.title & "'"
-          else:
-            app.msg = "dag: review (" & $ledger.pending[i].acceptCount &
-                      "/" & $minReviewers & ")"
-          break
-    except LedgerError as e:
-      app.msg = "dag review: " & e.msg
-  of "dag-sync-request":
-    # send the full ledger state
-    if s.isHost:
-      var papers = newJArray()
-      for pid, p in ledger.papers:
-        papers.add %*{"id": p.id, "title": p.title,
-                      "authors": p.authors, "fee": p.fee,
-                      "citations": p.citations.mapIt(
-                        %*{"paperId": it.paperId, "doi": it.doi})}
-      var balances = newJObject()
-      for id, bal in ledger.balances:
-        balances[id] = newJInt(bal)
-      var genesis = newJObject()
-      for doi, pid in ledger.genesisDoi:
-        genesis[doi] = newJString(pid)
-      s.peers[fd].sendLine(%*{"t": "dag-ledger",
-        "papers": papers, "balances": balances, "genesis": genesis,
-        "order": ledger.order.mapIt(newJString(it))})
-  of "dag-ledger":
-    # receive the full ledger state
-    if not s.isHost:
-      var l = Ledger(supply: 0)
-      for p in j["papers"]:
-        var cites: seq[Citation]
-        for c in p["citations"]:
-          cites.add Citation(paperId: c["paperId"].getStr(),
-                              doi: c["doi"].getStr())
-        let paper = Paper(id: p["id"].getStr(),
-                          title: p["title"].getStr(),
-                          authors: p["authors"].mapIt(it.getStr()),
-                          citations: cites, fee: p["fee"].getInt())
-        l.papers[paper.id] = paper
-      for k, v in j["balances"]:
-        l.balances[k] = v.getInt()
-      for k, v in j["genesis"]:
-        l.genesisDoi[k] = v.getStr()
-      for o in j["order"]:
-        l.order.add o.getStr()
-      ledger = l
-      dagReady = true
-      app.msg = "dag: synced (" & $l.papers.len & " papers)"
   of "diverge":
     # a returning guest edited while apart, and so did we: review it too.
     # First resolver wins; the review snapshot is the base at the drop.
@@ -608,7 +528,16 @@ proc handleLine(app: var App; s: CollabSession; fd: int; line: string) =
       return
     dropPeer(s, fd)
     app.msg = "collab: peer left"
-  else: discard
+  else:
+    let kind = j["t"].getStr()
+    if gCollabHandlers.hasKey(kind):
+      let reply = proc(x: JsonNode) =
+        if s.peers.hasKey(fd): s.peers[fd].sendLine(x)
+      let relay = proc(x: JsonNode) =
+        if s.isHost:
+          for ofd, p in s.peers.mpairs:
+            if ofd != fd: p.sendLine(x)
+      gCollabHandlers[kind](app, j, s.isHost, reply, relay)
 
 
 proc tick(app: var App; s: CollabSession) =
@@ -936,26 +865,11 @@ proc extend*(app: var App) =
     (if session.isHost: "host site " & $session.site & ", " &
       $session.peers.len & " peer(s), " & $session.doc.docLen & " chars" & tox
      else: "guest (site " & $session.site & "), " & $session.doc.docLen & " chars" & tox))
-  # DAG messages travel over the collab channel
-  gDagSend = proc(j: JsonNode) =
-    if session != nil:
-      if session.isHost:
-        for fd, p in session.peers.mpairs: p.sendLine(j)
-      else:
-        for fd, p in session.peers.mpairs: p.sendLine(j); break
-
   addHook("tick", proc(a: var App) =
-    # update the status circle color
-    if session == nil and (not dagReady or ledger.pending.len == 0):
-      gStatusCircle = color(0xb0, 0xb0, 0xb0)   # gray: offline
-    elif session != nil and (not dagReady or ledger.pending.len == 0):
-      gStatusCircle = color(0x40, 0xc0, 0x40)   # green: connected, idle
-    elif dagReady and ledger.pending.len > 0:
-      gStatusCircle = color(0xe0, 0xc0, 0x00)   # yellow: papers to review
-      for reg in ledger.pending:
-        for r in reg.reviews:
-          if r.verdict == rvSendBack or r.verdict == rvReject:
-            gStatusCircle = color(0xe0, 0x40, 0x40)  # red: action needed
+    # the status circle: gray offline, green connected; packages may recolour
+    var c = if session == nil: color(0xb0, 0xb0, 0xb0) else: color(0x40, 0xc0, 0x40)
+    for h in gCollabStatusHooks: c = h(a, session != nil, c)
+    gStatusCircle = c
     if session != nil:
       try: tick(a, session)
       except CatchableError as e:

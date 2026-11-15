@@ -67,7 +67,6 @@ proc configure*(app: var App) =
   bindkey("C--", "zoom-out")
   bindkey("C-0", "zoom-reset")
   bindkey("C-c C-o", "open-link")       # open org link at cursor
-  bindkey("C-c a", "claude")            # claude in the bottom panel (best-effort)
   bindkey("M-t", "terminal")            # bash terminal in the bottom panel
   bindkey("C-c C-t", "theme")           # pick a theme (palette); also M-x theme
 
@@ -151,8 +150,6 @@ proc configure*(app: var App) =
   # Belt-and-suspenders: the login-shell PATH probe above already resolves
   # this, but pin it explicitly in case that probe ever fails silently.
   addExecPath("~/Documents/.brew/bin")
-  # GitHub Copilot language server (installed by the Emacs copilot package).
-  addExecPath("~/.emacs.d/.cache/copilot/bin")
   # gLoadLoginPath = false
 
   # Remote sessions: org's `:dir "/ssh:host|METHOD:user@host:/path"` (or
@@ -167,20 +164,6 @@ proc configure*(app: var App) =
   # Note: the editor waits while the job starts.
   gRemoteLaunchTimeout = 600
 
-  # The `claude` action (C-c a) runs this. It's a real shell command (see
-  # startPty), so `||` works: try to resume the last conversation in the
-  # project, and if `--continue` finds none ("No conversation found to
-  # continue", exit 1) fall through to a fresh chat instead of exiting.
-  gClaudeCmd = "claude --continue || claude"
-  # gClaudeCmd = "claude"                # always start fresh instead
-
-  # When true (default), launching claude (C-c a) injects `--settings` hooks so
-  # its Edit/Write file changes pop into THIS editor's diff pane. Set false to
-  # launch claude with no injected hooks.
-  gClaudeDiffHooks = true
-  # gClaudeDiffHooks = false             # opt out of the diff-on-edit popups
-  # gClaudeMod = false                   # don't load the wkb-view mod (formulas and
-                                         # PNGs as pictures; claude-mod/wkb-view)
 
   # CriticMarkup (tracked changes) is fontified in org buffers automatically:
   # {++ins++} green, {--del--} red, {~~old~>new~~} red->green, {>>comment<<}

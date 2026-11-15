@@ -19,7 +19,7 @@ import std/strutils
 # Settings.
 # setOpt("gRemoteLaunchTimeout", 600)
 # setOpt("gBufferTabs", true)
-# setOpt("gClaudeCmd", "claude --continue || claude")
+# setOpt("gClaudeCmd", "claude --continue || claude")   # with the claude package
 
 # A command is an exported proc, registered by name.
 proc shoutFileName*() =

@@ -4,7 +4,7 @@
 when not defined(wkbVmConfig):
   echo "vmconfig: skipped (built without the VM)"
 else:
-  import wkbcore, wkbvmconfig
+  import wkbcore, wkbvmconfig, wkbpkg
   import std/[os, strutils, tables]
 
   let dir = getTempDir() / "wkb-test-vmconfig"
@@ -17,6 +17,11 @@ else:
   registerBuiltins()
   bindkey("C-c z", "palette")       # stands in for a compiled binding
   gRemoteMethods["workq"] = "qsub -I -q workq"
+  # settings a package registers (as the claude package does gClaudeCmd)
+  var gPkgStr = "pkg default"
+  var gPkgFlag = true
+  registerOption("gPkgStr", gPkgStr)
+  registerOption("gPkgFlag", gPkgFlag)
   var app: App
   app.termActive = -1
   app.filePath = "/tmp/note.org"
@@ -33,13 +38,17 @@ else:
 bindkey("C-c q", "palette")
 setOpt("gRemoteLaunchTimeout", 77)
 setOpt("gBufferTabs", true)
-setOpt("gClaudeCmd", "claude")
+setOpt("gPkgStr", "set by config")
+setOpt("gPkgFlag", false)
+addChannel("keybase://private/me/wkb-channel")
 """
   doAssert reload().startsWith("config reloaded"), app.msg
   doAssert gRemoteMethods["giant"] == "qsub -I -l select=1:host=giant"
   doAssert gRemoteMethods["workq"] == "qsub -I -q workq"     # compiled entry kept
   doAssert gKeymap["C-c q"] == "palette"
-  doAssert gRemoteLaunchTimeout == 77 and gBufferTabs and gClaudeCmd == "claude"
+  doAssert gRemoteLaunchTimeout == 77 and gBufferTabs
+  doAssert gPkgStr == "set by config" and not gPkgFlag, gPkgStr
+  doAssert gChannels == @[defaultChannel, "keybase://private/me/wkb-channel"], $gChannels
 
   # A broken config changes nothing, whatever kind of error it has.
   for broken in ["""bindkey("C-c w", "palette")
@@ -59,6 +68,7 @@ defcommand("x", "x", "noSuchProc")
     doAssert "C-c w" notin gKeymap, broken
     doAssert gRemoteMethods.hasKey("giant"), broken
     doAssert gRemoteLaunchTimeout == 77, broken
+    doAssert gPkgStr == "set by config" and not gPkgFlag, broken
 
   # Removing a line removes its effect, and compiled values come back.
   write """unbindkey("C-c z")
@@ -67,6 +77,8 @@ defcommand("x", "x", "noSuchProc")
   doAssert "giant" notin gRemoteMethods and "C-c q" notin gKeymap
   doAssert "C-c z" notin gKeymap
   doAssert gRemoteLaunchTimeout == 600 and not gBufferTabs
+  doAssert gPkgStr == "pkg default" and gPkgFlag, gPkgStr   # package options too
+  doAssert gChannels == @[defaultChannel], $gChannels       # and channels
   write ""
   doAssert reload().startsWith("config reloaded"), app.msg
   doAssert gKeymap["C-c z"] == "palette"        # unbindkey undone with its line

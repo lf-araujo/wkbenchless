@@ -1,6 +1,6 @@
-## Control-socket client shared by the standalone `wkbctl` binary and the
-## `wkbenchless ctl <verb>` subcommand -- so shipping just `wkbenchless` is
-## enough. Loopback TCP (127.0.0.1), cross-platform (works on Windows too).
+## Control-socket client behind `wkbenchless ctl <verb>` (and `wkbctl`, which
+## is the same binary under another name: a symlink the editor puts on its
+## terminals' PATH) -- shipping just `wkbenchless` is enough. Loopback TCP (127.0.0.1), cross-platform (works on Windows too).
 ##
 ## Reads <cache>/wkbenchless/control.port ("port\ntoken"), connects, and sends
 ## "token\n<request>"; the token authenticates to the running editor.

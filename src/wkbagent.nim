@@ -1,4 +1,4 @@
-## agent_tools -- wkbctl verbs for coding agents (3code / Claude Code in the
+## wkbagent -- wkbctl verbs for coding agents (3code / Claude Code in the
 ## terminal panel): the useful parts of nimlangserver's MCP tool set -- which is
 ## nimsuggest underneath -- plus session-panel runners, so an agent can locate
 ## symbols, check and build without reading whole files or spawning invisible
@@ -408,7 +408,7 @@ proc registerNimSession() =
     argv: @[self, "nim-host"],
     cwd: cwd,
     prime: "",                 # the host initialises itself on startup
-    ready: "",                 # ... and prints NIMACSxREADY then, no priming
+    ready: "",                 # ... and prints WKBDRVxREADY then, no priming
     run: "RUN {file} {nonce}\n",
     quit: "QUIT\n")
   registerRepl("nimteractive", spec)
@@ -421,7 +421,8 @@ proc vHelp(app: var App; args: seq[string]; body: string): string =
     result.add "  " & name &
       (if gCtlVerbHelp.hasKey(name): "  --  " & gCtlVerbHelp[name] else: "") & "\n"
 
-proc extend*(app: var App) =
+proc registerAgentTools*(app: var App) =
+  ## Core: the agent verbs are part of the editor, not a package.
   registerNimSession()
   registerCtlVerb("help", "list these verbs", vHelp)
   registerCtlVerb("symbols",

@@ -72,7 +72,7 @@ type
   SourceLanguage* = enum
     langNone, langNim, langCpp, langCsharp, langC, langJava, langJs,
     langXml, langHtml, langConsole, langPython, langRust, langMarkdown,
-    langR, langOrg          ## added for wkbenchless (nimacs)
+    langR, langOrg          ## added for wkbenchless
 
   RenderFlag* = enum
     rfInlineImages,     ## Render whole-line image links inline: Markdown

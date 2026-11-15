@@ -17,18 +17,117 @@
 ##   dag-bib <paperId>                 -- generate the BibTeX entry
 ##   dag-sync                          -- request the full ledger from the host
 ##
-## Review channel: DAG messages travel over the collab TCP session
-## (tox_collab.nim) as new message types. The host relays them like
-## any other message.
+## Review channel: DAG messages travel over the collab session as their own
+## message kinds (dag-paper, dag-review, dag-sync-request, dag-ledger),
+## registered with tox_collab's channel API, which knows nothing about them.
+## The host relays papers and reviews to the other guests.
 
 import wkbcore
 import wkbdag
 import wkbbib
+import tox_collab           # requires the collab package: the review channel
 import std/[strutils, tables, json, sequtils]
 
 var ledger*: Ledger
 var dagReady* = false
-var gDagSend*: proc(j: JsonNode) = nil   ## set by tox_collab: send a DAG message to peers
+
+# -- wire format -----------------------------------------------------------------
+proc paperJson(p: Paper): JsonNode =
+  %*{"t": "dag-paper", "id": p.id, "title": p.title, "authors": p.authors,
+     "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
+
+proc ledgerJson(l: Ledger): JsonNode =
+  var papers = newJArray()
+  for pid, p in l.papers:
+    papers.add %*{"id": p.id, "title": p.title, "authors": p.authors, "fee": p.fee,
+                  "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
+  var balances = newJObject()
+  for id, bal in l.balances: balances[id] = newJInt(bal)
+  var genesis = newJObject()
+  for doi, pid in l.genesisDoi: genesis[doi] = newJString(pid)
+  %*{"t": "dag-ledger", "papers": papers, "balances": balances, "genesis": genesis,
+     "order": l.order.mapIt(newJString(it))}
+
+proc citationsOf(j: JsonNode): seq[Citation] =
+  for c in j["citations"]:
+    result.add Citation(paperId: c["paperId"].getStr(), doi: c["doi"].getStr())
+
+proc onDagPaper(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
+  ## A paper submitted for review: relay it (host), add it to our pending list.
+  relay(j)
+  try:
+    let p = Paper(id: j["id"].getStr(), title: j["title"].getStr(),
+                  authors: j["authors"].mapIt(it.getStr()),
+                  citations: citationsOf(j), fee: defaultFee)
+    if not ledger.isCommitted(p.id) and not ledger.pending.anyIt(it.paper.id == p.id):
+      ledger.pending.add Registration(paper: p)
+      app.msg = "dag: paper for review -- '" & p.title &
+                "' -- wkbctl dag-review " & p.id[0 ..< 8] & " accept"
+  except CatchableError:
+    app.msg = "dag: malformed dag-paper message"
+
+proc onDagReview(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
+  ## A review: relay it (host), apply it, commit when the threshold is met.
+  relay(j)
+  try:
+    let pid = j["paperId"].getStr()
+    let verdict = case j["verdict"].getStr()
+      of "rvAccept": rvAccept
+      of "rvReject": rvReject
+      of "rvSendBack": rvSendBack
+      of "rvAbstain": rvAbstain
+      else: rvAccept
+    ledger.addReview(pid, Review(paperId: pid, reviewerId: j["reviewer"].getStr(),
+                                 verdict: verdict, comment: ""))
+    for i in 0 ..< ledger.pending.len:
+      if ledger.pending[i].paper.id == pid:
+        if ledger.readyToCommit(ledger.pending[i]):
+          var reg = ledger.pending[i]
+          ledger.commit(reg)
+          app.msg = "dag: committed '" & reg.paper.title & "'"
+        else:
+          app.msg = "dag: review (" & $ledger.pending[i].acceptCount &
+                    "/" & $minReviewers & ")"
+        break
+  except LedgerError as e:
+    app.msg = "dag review: " & e.msg
+  except KeyError:
+    app.msg = "dag: malformed dag-review message"
+
+proc onDagSyncRequest(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
+  ## A guest asks for the whole ledger: the host answers.
+  if isHost and dagReady:
+    reply(ledgerJson(ledger))
+    for reg in ledger.pending: reply(paperJson(reg.paper))
+
+proc onDagLedger(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
+  ## The host's whole ledger: a guest replaces its own with it.
+  if isHost: return
+  try:
+    var l = Ledger(supply: 0)
+    for p in j["papers"]:
+      let paper = Paper(id: p["id"].getStr(), title: p["title"].getStr(),
+                        authors: p["authors"].mapIt(it.getStr()),
+                        citations: citationsOf(p), fee: p["fee"].getInt())
+      l.papers[paper.id] = paper
+    for k, v in j["balances"]: l.balances[k] = v.getInt()
+    for k, v in j["genesis"]: l.genesisDoi[k] = v.getStr()
+    for o in j["order"]: l.order.add o.getStr()
+    ledger = l
+    dagReady = true
+    app.msg = "dag: synced (" & $l.papers.len & " papers)"
+  except KeyError:
+    app.msg = "dag: malformed dag-ledger message"
+
+proc dagStatus(app: App; connected: bool; base: Color): Color =
+  ## The collab status circle: yellow while papers wait for review, red when
+  ## one was sent back or rejected.
+  result = base
+  if dagReady and ledger.pending.len > 0:
+    result = color(0xe0, 0xc0, 0x00)
+    for reg in ledger.pending:
+      if reg.reviews.anyIt(it.verdict in {rvSendBack, rvReject}):
+        return color(0xe0, 0x40, 0x40)
 
 # -- org header extraction -----------------------------------------------------
 proc orgHeader*(text: string; name: string): string =
@@ -89,6 +188,15 @@ proc resolveCitations*(l: Ledger; citeKeys: seq[string]): seq[Citation] =
 
 # -- ctl verbs ------------------------------------------------------------------
 proc extend*(app: var App) =
+  registerCollabHandler("dag-paper", onDagPaper)
+  registerCollabHandler("dag-review", onDagReview)
+  registerCollabHandler("dag-sync-request", onDagSyncRequest)
+  registerCollabHandler("dag-ledger", onDagLedger)
+  onPeerJoined(proc(a: var App; send: CollabSend) =
+    if dagReady:                      # a new guest gets the ledger and the queue
+      send(ledgerJson(ledger))
+      for reg in ledger.pending: send(paperJson(reg.paper)))
+  onCollabStatus(dagStatus)
   registerCtlVerb("dag-init", "create a ledger: <supply> <id1,id2,...>",
     proc(a: var App; args: seq[string]; body: string): string =
       if args.len < 2: return "usage: dag-init <supply> <id1,id2,...>"
@@ -121,6 +229,7 @@ proc extend*(app: var App) =
       try:
         let p = makePaper(title, authors, citations)
         ledger.submit(p)
+        collabBroadcast(paperJson(p))       # to the reviewers in the session
         a.msg = "dag: submitted '" & title & "' (" & $citations.len &
                 " citations) -- id=" & p.id[0 ..< 8] &
                 " -- awaiting " & $minReviewers & " reviews"
@@ -153,9 +262,8 @@ proc extend*(app: var App) =
         ledger.addReview(pid, Review(paperId: pid, reviewerId: reviewer,
                                      verdict: verdict, comment: ""))
         # broadcast the review to collab peers
-        if gDagSend != nil:
-          gDagSend(%*{"t": "dag-review", "paperId": pid,
-                      "reviewer": reviewer, "verdict": $verdict})
+        collabBroadcast(%*{"t": "dag-review", "paperId": pid,
+                           "reviewer": reviewer, "verdict": $verdict})
         # check if ready to commit
         for i in 0 ..< ledger.pending.len:
           if ledger.pending[i].paper.id == pid:
@@ -283,9 +391,9 @@ proc extend*(app: var App) =
 
   registerCtlVerb("dag-sync", "request the full ledger from the collab host",
     proc(a: var App; args: seq[string]; body: string): string =
-      if not dagReady: return "dag: no ledger"
-      # TODO: send a dag-sync-request over the collab channel
-      "dag: sync not yet implemented (next phase)")
+      if not collabConnected(): return "dag: not in a collab session (tox-join first)"
+      collabBroadcast(%*{"t": "dag-sync-request"})
+      "dag: asked the host for its ledger")
 
   # commands for interactive use
   defcommand("dag-submit", "Submit this buffer as a paper to the DAG",
@@ -304,6 +412,7 @@ proc extend*(app: var App) =
     try:
       let p = makePaper(title, authors, citations)
       ledger.submit(p)
+      collabBroadcast(paperJson(p))         # to the reviewers in the session
       a.msg = "dag: submitted '" & title & "' -- " &
               $citations.len & " citations, id=" & p.id[0 ..< 8]
     except LedgerError as e:

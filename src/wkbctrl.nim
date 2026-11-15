@@ -478,6 +478,32 @@ proc writePrivate(path, text: string) =
     when defined(posix): setFilePermissions(path, {fpUserRead, fpUserWrite})
   except CatchableError: discard
 
+proc ctlShimDir*(): string = getCacheDir() / "wkbenchless" / "bin"
+
+proc exportCtlShim() =
+  ## `wkbctl` is this binary under another name (wkbenchless.nim dispatches on
+  ## argv[0]), so there is no separate client to build or install: point a
+  ## `wkbctl` symlink in the cache at the running executable and put its dir
+  ## first on PATH, which terminals and sessions inherit. Windows has no cheap
+  ## symlink, so there it is `wkbenchless ctl <verb>`.
+  when defined(posix):
+    try:
+      let dir = ctlShimDir()
+      let link = dir / "wkbctl"
+      let target = getAppFilename()
+      createDir(dir)
+      if symlinkExists(link) or fileExists(link):
+        if symlinkExists(link) and expandSymlink(link) == target: discard
+        else:
+          removeFile(link)
+          createSymlink(target, link)
+      else:
+        createSymlink(target, link)
+      let path = getEnv("PATH")
+      if dir notin path.split(PathSep):
+        putEnv("PATH", dir & $PathSep & path)
+    except CatchableError: discard
+
 proc startControl*(): ControlServer =
   ## Bind a loopback listener; record port+token so clients can find and
   ## authenticate to it. On failure the listener stays nil and `poll` is a no-op.
@@ -514,6 +540,7 @@ proc startControl*(): ControlServer =
     # terminals (notably the claude PTY) inherit them and target this editor.
     putEnv("WKB_CTL_PORT", $port.int)
     putEnv("WKB_CTL_TOKEN", result.token)
+    exportCtlShim()
   except CatchableError:
     result = ControlServer()
 

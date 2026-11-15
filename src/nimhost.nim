@@ -2,7 +2,7 @@
 ## session text protocol instead of a python carrier or an external binary.
 ##
 ## Spawned as `wkbenchless nim-host` (see wkbenchless.nim's subcommand
-## dispatch) and wired up as the `nimteractive` REPL in agent_tools.nim. On
+## dispatch) and wired up as the `nimteractive` REPL in wkbagent.nim. On
 ## startup it prints the ready token; then for each `RUN <file> <nonce>` line
 ## it evals the file's code in the warm session (nimsession.nim) and brackets
 ## that block's captured output with the BEGIN/END markers + nonce the session
@@ -12,9 +12,9 @@ import std/[strutils, os]
 import nimsession
 
 const                       # split literals so they never appear contiguously
-  BOR = "__NIMACS" & "_BOR__"
-  EOR = "__NIMACS" & "_END__"
-  RDY = "NIMACS" & "xREADY"
+  BOR = "__WKBDRV" & "_BOR__"
+  EOR = "__WKBDRV" & "_END__"
+  RDY = "WKBDRV" & "xREADY"
 
 proc nimHost*(): int =
   initGlobalSession()

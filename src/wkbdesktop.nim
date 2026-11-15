@@ -15,11 +15,15 @@ const
   srcFile = currentSourcePath()
   assetsDir = srcFile[0 ..< srcFile.rfind({'/', '\\'})] & "/../assets"
   iconSizes = [16, 24, 32, 48, 64, 128, 256, 512]
+  # A nimble install keeps src/ only, so M-x rebuild there has no assets/:
+  # that build embeds no icons, and install-desktop keeps the installed ones.
+  haveIcons = fileExists(assetsDir & "/icon/wkbenchless.svg")
   iconPngs = (proc (): seq[(int, string)] =
-    for s in iconSizes:
-      result.add (s, staticRead(assetsDir & "/icon/png/wkbenchless-" & $s & ".png")))()
-  iconSvg = staticRead(assetsDir & "/icon/wkbenchless.svg")
-  iconIcns = staticRead(assetsDir & "/icon/wkbenchless.icns")
+    when haveIcons:
+      for s in iconSizes:
+        result.add (s, staticRead(assetsDir & "/icon/png/wkbenchless-" & $s & ".png")))()
+  iconSvg = when haveIcons: staticRead(assetsDir & "/icon/wkbenchless.svg") else: ""
+  iconIcns = when haveIcons: staticRead(assetsDir & "/icon/wkbenchless.icns") else: ""
   desktopTemplate = """[Desktop Entry]
 Type=Application
 Name=wkbenchless
@@ -52,8 +56,9 @@ proc installDesktop*(): int =
     let res = getHomeDir() / "Applications" / "wkbenchless.app" / "Contents" / "Resources"
     try:
       createDir(res)
-      writeFile(res / "wkbenchless.icns", iconIcns)
-      echo "installed icon -> ", res / "wkbenchless.icns"
+      if iconIcns.len > 0:
+        writeFile(res / "wkbenchless.icns", iconIcns)
+        echo "installed icon -> ", res / "wkbenchless.icns"
       return 0
     except CatchableError as e:
       echo "install-desktop failed: ", e.msg
@@ -69,8 +74,9 @@ proc installDesktop*(): int =
         let dir = hicolor / ($s & "x" & $s) / "apps"
         createDir(dir)
         writeFile(dir / "wkbenchless.png", data)
-      createDir(hicolor / "scalable" / "apps")
-      writeFile(hicolor / "scalable" / "apps" / "wkbenchless.svg", iconSvg)
+      if iconSvg.len > 0:
+        createDir(hicolor / "scalable" / "apps")
+        writeFile(hicolor / "scalable" / "apps" / "wkbenchless.svg", iconSvg)
       let apps = share / "applications"
       createDir(apps)
       let entry = apps / "wkbenchless.desktop"

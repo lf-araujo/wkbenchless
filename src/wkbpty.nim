@@ -470,9 +470,9 @@ proc stripAnsi*(s: string): string
 
 proc driverLine(s: string): bool =
   ## A session driver's own output: the run call's echo, the BEGIN/END markers,
-  ## the ready ping. Every one carries "nimacs" (split in the driver's source,
+  ## the ready ping. Every one carries "wkbdrv" (split in the driver's source,
   ## so a definition's echo can't match by accident).
-  "nimacs" in s.toLowerAscii
+  "wkbdrv" in s.toLowerAscii
 
 proc showOutput(t: var Pty; chunk: string) =
   ## Put new output on the screen grid. A terminal gets it as is; a REPL

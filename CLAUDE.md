@@ -10,8 +10,9 @@ The socket is live when this responds:
 wkbctl blocks    # lists #+begin_src blocks as "  <line>: <header>"
 ```
 If `wkbctl` isn't found or errors, wkbenchless isn't running here — work with
-files normally. (`wkbctl <verb>` is just `wkbenchless ctl <verb>` — the editor
-binary embeds the same client; either works, on Linux/macOS/Windows.)
+files normally. (`wkbctl <verb>` is just `wkbenchless ctl <verb>`: the editor
+puts a `wkbctl` symlink to itself first on its terminals' PATH. There is no
+separate wkbctl binary; on Windows use `wkbenchless ctl <verb>`.)
 
 ## Read the live buffer
 - `wkbctl buffer` — the current buffer's full text (use this, not the file on
@@ -66,7 +67,7 @@ ad-hoc, throwaway code:
 echo 'summary(fit)' | wkbctl eval r default     # ad-hoc in the r/default session
 ```
 
-## Agent verbs (extensions/agent_tools.nim)
+## Agent verbs (src/wkbagent.nim, built in)
 Run `wkbctl help` to list these from the running editor — it is the source of
 truth. Symbol intelligence over a persistent nimsuggest (locate without
 reading files; positions are `file line [word|col]`, the word locates the
@@ -126,7 +127,6 @@ active buffer (the client sends the new file's path).
 ## Building this project
 ```sh
 nim c --hints:off -o:wkbenchless src/wkbenchless.nim   # the editor
-nim c --hints:off -o:wkbctl src/wkbctl.nim             # the control CLI
 # Linux builds the GPU driver (FigDraw + siwin) with Nim >= 2.4; an older nim
 # prints a note and builds the CPU X11 driver (-d:wkbX11 forces that).
 ```

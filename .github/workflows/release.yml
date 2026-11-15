@@ -1,7 +1,8 @@
 name: Build and release binaries
 
 # Adapted from the fastsem release-rlib.yml pattern, but for wkbenchless'
-# application binaries (wkbenchless + wkbctl) across Linux / macOS / Windows.
+# application binary (wkbenchless, which is also the ctl client) across
+# Linux / macOS / Windows.
 #
 # NOTE on portability -- all three now build:
 #   * Linux   -- uirelays X11 driver + POSIX PTY (openpt/fork).
@@ -131,8 +132,8 @@ jobs:
       # ── Build the single binary ────────────────────────────────────────────
       - name: Build wkbenchless
         run: |
-          # One binary per platform: `wkbenchless ctl <verb>` (or a `wkbctl`
-          # symlink) is the control client, so no separate wkbctl is shipped.
+          # One binary per platform: `wkbenchless ctl <verb>` is the control
+          # client (the editor puts a `wkbctl` symlink on its terminals' PATH).
           # On Windows the editor is a GUI-subsystem app (no console window).
           GUI=""
           # Windows links static (toxcore's pthreads, libgcc): one .exe, no DLLs.

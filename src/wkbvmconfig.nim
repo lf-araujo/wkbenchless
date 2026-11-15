@@ -14,6 +14,7 @@
 
 import compiler/[ast, vmdef, vm, nimeval, llstream, lineinfos, options, msgs]
 import wkbcore
+import wkbpkg               # gChannels / addChannel
 import std/[os, tables, strutils, hashes, sequtils, times]
 
 const
@@ -43,9 +44,11 @@ type
     extraPaths: seq[string]
     margins: Table[string, int]
     corpusRoots: seq[string]
-    claudeCmd, terminalDir, zoteroDir: string
+    terminalDir, zoteroDir: string
     remoteTimeout, latexDpi: int
-    bufferTabs, claudeDiffHooks, claudeMod: bool
+    bufferTabs: bool
+    channels: seq[string]
+    optionRestores: seq[proc()]   ## package options (registerOption), as they were
 
 var
   gInterp: Interpreter          ## the config now active (nil = none)
@@ -59,10 +62,10 @@ proc captureBaseline() =
   gBase = Baseline(commands: gCommands, keymap: gKeymap, hooks: gHooks,
     remoteMethods: gRemoteMethods, extraPaths: gExtraPaths,
     margins: gReadingMargins, corpusRoots: gCorpusRoots,
-    claudeCmd: gClaudeCmd, terminalDir: gTerminalDir, zoteroDir: gZoteroDir,
+    terminalDir: gTerminalDir, zoteroDir: gZoteroDir,
     remoteTimeout: gRemoteLaunchTimeout, latexDpi: gLatexDpi,
-    bufferTabs: gBufferTabs, claudeDiffHooks: gClaudeDiffHooks,
-    claudeMod: gClaudeMod)
+    bufferTabs: gBufferTabs, channels: gChannels)
+  for _, o in gOptions: gBase.optionRestores.add o.save()
 
 proc restoreBaseline() =
   gCommands = gBase.commands
@@ -72,14 +75,13 @@ proc restoreBaseline() =
   gExtraPaths = gBase.extraPaths
   gReadingMargins = gBase.margins
   gCorpusRoots = gBase.corpusRoots
-  gClaudeCmd = gBase.claudeCmd
   gTerminalDir = gBase.terminalDir
   gZoteroDir = gBase.zoteroDir
   gRemoteLaunchTimeout = gBase.remoteTimeout
   gLatexDpi = gBase.latexDpi
   gBufferTabs = gBase.bufferTabs
-  gClaudeDiffHooks = gBase.claudeDiffHooks
-  gClaudeMod = gBase.claudeMod
+  gChannels = gBase.channels
+  for restore in gBase.optionRestores: restore()
 
 proc vmRuntimeDir(): string =
   ## The directory holding the unpacked stdlib and host API, created on first
@@ -118,28 +120,39 @@ proc callConfigProc(a: var App; procName: string) =
   except VmConfigError as e:
     a.msg = "config: " & e.msg.splitLines()[0]
 
+proc packageOption(name: string; kind: OptionKind): bool =
+  ## A setting a package registered (registerOption) with this type.
+  gOptions.hasKey(name) and gOptions[name].kind == kind
+
+proc optionSaver(name: string): proc() =
+  ## Snapshot a package option before a trial set; nil if it is not one.
+  if gOptions.hasKey(name): gOptions[name].save() else: nil
+
 proc setStringOption(name, value: string): bool =
   result = true
   case name
-  of "gClaudeCmd": gClaudeCmd = value
   of "gTerminalDir": gTerminalDir = value
   of "gZoteroDir": gZoteroDir = value
-  else: result = false
+  else:
+    if packageOption(name, okString): gOptions[name].setStr(value)
+    else: result = false
 
 proc setIntOption(name: string; value: int): bool =
   result = true
   case name
   of "gRemoteLaunchTimeout": gRemoteLaunchTimeout = value
   of "gLatexDpi": gLatexDpi = value
-  else: result = false
+  else:
+    if packageOption(name, okInt): gOptions[name].setInt(value)
+    else: result = false
 
 proc setBoolOption(name: string; value: bool): bool =
   result = true
   case name
   of "gBufferTabs": gBufferTabs = value
-  of "gClaudeDiffHooks": gClaudeDiffHooks = value
-  of "gClaudeMod": gClaudeMod = value
-  else: result = false
+  else:
+    if packageOption(name, okBool): gOptions[name].setBool(value)
+    else: result = false
 
 proc bindHostApi(i: Interpreter) =
   template host(name: string; body: untyped) =
@@ -183,23 +196,32 @@ proc bindHostApi(i: Interpreter) =
   host("applyTheme"):
     let name = getString(a, 0)
     whenLoaded(proc(x: var App) = applyThemeByName(x, name))
+  host("addChannel"):
+    let url = getString(a, 0)
+    whenLoaded(proc(x: var App) = addChannel(url))
   host("setStringOpt"):
     let name = getString(a, 0); let value = getString(a, 1)
-    let saved = (gClaudeCmd, gTerminalDir, gZoteroDir)
+    let saved = (gTerminalDir, gZoteroDir)
+    let undo = optionSaver(name)
     unknownOption(setStringOption(name, value), name)
-    (gClaudeCmd, gTerminalDir, gZoteroDir) = saved
+    (gTerminalDir, gZoteroDir) = saved
+    if undo != nil: undo()
     whenLoaded(proc(x: var App) = discard setStringOption(name, value))
   host("setIntOpt"):
     let name = getString(a, 0); let value = int(getInt(a, 1))
     let saved = (gRemoteLaunchTimeout, gLatexDpi)
+    let undo = optionSaver(name)
     unknownOption(setIntOption(name, value), name)
     (gRemoteLaunchTimeout, gLatexDpi) = saved
+    if undo != nil: undo()
     whenLoaded(proc(x: var App) = discard setIntOption(name, value))
   host("setBoolOpt"):
     let name = getString(a, 0); let value = getBool(a, 1)
-    let saved = (gBufferTabs, gClaudeDiffHooks, gClaudeMod)
+    let saved = gBufferTabs
+    let undo = optionSaver(name)
     unknownOption(setBoolOption(name, value), name)
-    (gBufferTabs, gClaudeDiffHooks, gClaudeMod) = saved
+    gBufferTabs = saved
+    if undo != nil: undo()
     whenLoaded(proc(x: var App) = discard setBoolOption(name, value))
   host("status"):
     let msg = getString(a, 0)
@@ -289,6 +311,9 @@ proc vmConfigStartup*(app: var App) =
   ## Called once, after the compiled config and the extensions.
   captureBaseline()
   gVmReload = reloadVmConfig
-  if fileExists(userVmConfigPath()):
+  # First run: create config.nims from the template, so it is there to edit
+  # and a reload never reports a missing file. A read-only config dir just
+  # leaves the editor on its compiled defaults.
+  if seedVmConfig():
     let outcome = loadVmConfig(app, atStartup = true)
     if outcome.startsWith("config error"): app.msg = outcome

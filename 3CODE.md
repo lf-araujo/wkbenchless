@@ -10,8 +10,9 @@ The socket is live when this responds:
 wkbctl blocks    # lists #+begin_src blocks as "  <line>: <header>"
 ```
 If `wkbctl` isn't found or errors, wkbenchless isn't running here — work with
-files normally. (`wkbctl <verb>` is just `wkbenchless ctl <verb>` — the editor
-binary embeds the same client; either works, on Linux/macOS/Windows.)
+files normally. (`wkbctl <verb>` is just `wkbenchless ctl <verb>`: the editor
+puts a `wkbctl` symlink to itself first on its terminals' PATH. There is no
+separate wkbctl binary; on Windows use `wkbenchless ctl <verb>`.)
 
 ## Read the live buffer
 - `wkbctl buffer` — the current buffer's full text (use this, not the file on
@@ -35,7 +36,7 @@ echo 'summary(fit)' | wkbctl eval r default     # ad-hoc in the r/default sessio
 `eval` takes `<lang> <session>` (defaults `r default`); the session's live
 process is the same one shown in the bottom panel, so state carries over.
 
-## Agent verbs (extensions/agent_tools.nim)
+## Agent verbs (src/wkbagent.nim, built in)
 Run `wkbctl help` to list these from the running editor — it is the source of
 truth. Symbol intelligence over a persistent nimsuggest (locate without
 reading files):
@@ -91,7 +92,6 @@ git show HEAD:path/file > /tmp/old && wkbctl diff /tmp/old path/file "what chang
 ## Building this project
 ```sh
 nim c --hints:off -o:wkbenchless src/wkbenchless.nim   # the editor
-nim c --hints:off -o:wkbctl src/wkbctl.nim             # the control CLI
 ```
 Extensions live in `extensions/*.nim` (each `proc extend*(app: var App)`), are
 compiled in on `C-c r`, and filenames must be valid Nim identifiers (use `_`).

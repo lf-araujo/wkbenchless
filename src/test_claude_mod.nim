@@ -5,6 +5,7 @@
 ##   nim c -r --hints:off src/test_claude_mod.nim
 import std/[os, strutils, times]
 import wkbcore
+import ../extensions/claude   # the claude package (extensions/claude.nim)
 
 let tmp = getTempDir() / "wkb_test_claude_mod"
 removeDir(tmp)

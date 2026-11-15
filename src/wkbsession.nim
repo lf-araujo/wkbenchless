@@ -76,8 +76,8 @@ type
     hsWaitStart, hsLastProbe: float    ## epochTime; this step's budget/probe
 
 const
-  markerBegin = "__NIMACS_BOR__"
-  markerEnd = "__NIMACS_END__"
+  markerBegin = "__WKBDRV_BOR__"
+  markerEnd = "__WKBDRV_END__"
 
 const stageChunk = 400
   ## Bytes per staging line: at most ~4 chars each, so every typed line stays
@@ -103,14 +103,14 @@ let rSpec* = ReplSpec(
   # Output goes straight to the terminal between the markers (no sink), so the
   # session pane shows it as it is produced -- model-fit progress included --
   # and the job captures the same text from the PTY.
-  prime: ".nimacs_run <- function(path, nonce) { cat(paste0(\"__NIMACS\",\"_BOR__\"), nonce, \"\\n\"); " &
+  prime: ".wkbdrv_run <- function(path, nonce) { cat(paste0(\"__WKBDRV\",\"_BOR__\"), nonce, \"\\n\"); " &
          "options(warn=1); " &
          "._ex <- tryCatch(parse(path), error=function(e) { cat(\"Error:\",conditionMessage(e),\"\\n\"); expression() }); " &
          "for (._e in ._ex) tryCatch({ ._v <- withVisible(eval(._e, envir=globalenv())); if (._v$visible) print(._v$value) }, " &
          "error=function(e) cat(\"Error:\",conditionMessage(e),\"\\n\")); " &
-         "cat(paste0(\"\\n__NIMACS\",\"_END__\"), nonce, \"\\n\"); flush(stdout()) }\n",
-  ready: "cat(paste0(\"NIMACSx\",\"READY\"),\"\\n\")\n",
-  run: ".nimacs_run(\"{file}\",\"{nonce}\")\n",
+         "cat(paste0(\"\\n__WKBDRV\",\"_END__\"), nonce, \"\\n\"); flush(stdout()) }\n",
+  ready: "cat(paste0(\"WKBDRVx\",\"READY\"),\"\\n\")\n",
+  run: ".wkbdrv_run(\"{file}\",\"{nonce}\")\n",
   quit: "q('no')\n",
   # A session primed by an older driver may still have output sinks active
   # when a run is interrupted; drop them (a no-op otherwise).
@@ -131,17 +131,17 @@ let pySpec* = ReplSpec(
   env: @[("PYTHON_BASIC_REPL", "1")],   # kill PyREPL's ANSI so the PTY stays clean
   # Unbuffered (-u) and printed as it happens: the session pane streams output.
   prime: "import sys as _sys, traceback as _tb\n" &
-         "def _nimacs_run(path, nonce):\n" &
-         "    print('__NIMACS' '_BOR__', nonce)\n" &
+         "def _wkbdrv_run(path, nonce):\n" &
+         "    print('__WKBDRV' '_BOR__', nonce)\n" &
          "    try:\n" &
          "        exec(compile(open(path).read(),path,'exec'), globals())\n" &
          "    except Exception:\n" &
          "        _tb.print_exc(file=_sys.stdout)\n" &
-         "    print('\\n__NIMACS' '_END__', nonce)\n" &
+         "    print('\\n__WKBDRV' '_END__', nonce)\n" &
          "    _sys.stdout.flush()\n" &
          "\n",
-  ready: "print('NIMACS' 'xREADY')\n",
-  run: "_nimacs_run('{file}','{nonce}')\n",
+  ready: "print('WKBDRV' 'xREADY')\n",
+  run: "_wkbdrv_run('{file}','{nonce}')\n",
   quit: "exit()\n",
   writeBytesCode: proc(bytes: openArray[byte]; path, marker: string): string =
     result = "import os as _os_s\n" &
@@ -159,9 +159,9 @@ let bashSpec* = ReplSpec(
   env: @[("PS1", ""), ("PS2", "")],
   # adjacent quoted strings are concatenated by bash, so the marker literal
   # never appears contiguously in this function's definition.
-  prime: "nimacs_run() { echo \"__NIMACS\"\"_BOR__\" \"$2\"; source \"$1\" 2>&1; echo \"__NIMACS\"\"_END__\" \"$2\"; }\n",
-  ready: "echo \"NIMACS\"\"xREADY\"\n",
-  run: "nimacs_run '{file}' '{nonce}'\n",
+  prime: "wkbdrv_run() { echo \"__WKBDRV\"\"_BOR__\" \"$2\"; source \"$1\" 2>&1; echo \"__WKBDRV\"\"_END__\" \"$2\"; }\n",
+  ready: "echo \"WKBDRV\"\"xREADY\"\n",
+  run: "wkbdrv_run '{file}' '{nonce}'\n",
   quit: "exit\n",
   writeBytesCode: proc(bytes: openArray[byte]; path, marker: string): string =
     # \NNN octal escapes: printf resolves each before any %-scanning touches
@@ -204,13 +204,13 @@ proc startSession*(spec: ReplSpec): Session =
   result.pty.feed(spec.ready)                    # sync past banner + prime echo
   # mirror=false: the banner, the multi-line prime definition, and the REPL's
   # continuation prompts must NOT land in the pane (python's def spans many
-  # lines that don't carry the "nimacs" token the driver-line filter keys on).
+  # lines that don't carry the "wkbdrv" token the driver-line filter keys on).
   # Must actually check for the marker: an interpreter that never starts (R
   # missing on a remote host, a qsub login that silently dropped back to a
   # plain shell, ...) leaves this PTY sitting at some other prompt forever --
   # discarding the result used to hand back that broken session as if it were
   # ready, so every later run against it hung or failed with a useless error.
-  if "NIMACSxREADY" notin result.pty.readUntil("NIMACSxREADY", timeoutMs = probeWaitMs(spec), mirror = false):
+  if "WKBDRVxREADY" notin result.pty.readUntil("WKBDRVxREADY", timeoutMs = probeWaitMs(spec), mirror = false):
     result.pty.closePty(); return nil
 
 proc hsRead(s: Session) =
@@ -251,7 +251,7 @@ proc advanceStart(s: Session) =
       s.phase = spFailed; s.startFailed = "could not start tmux on the host"
   of spReattach:
     hsRead(s)
-    if "NIMACSxREADY" in s.hsAcc:
+    if "WKBDRVxREADY" in s.hsAcc:
       s.pty.feed(s.spec.prime)         # (re)define the run driver -- idempotent
       s.pty.feed(s.spec.ready)
       s.hsAcc = ""; s.hsWaitStart = epochTime()
@@ -294,7 +294,7 @@ proc advanceStart(s: Session) =
     # that exec'd it) answers; only then send the prime. Extra probes that
     # queue up are harmless: input order still puts the prime before any run.
     hsRead(s)
-    if "NIMACSxREADY" in s.hsAcc:
+    if "WKBDRVxREADY" in s.hsAcc:
       s.pty.feed(s.spec.prime)
       s.pty.feed(s.spec.ready)
       s.hsAcc = ""; s.hsWaitStart = epochTime()
@@ -307,7 +307,7 @@ proc advanceStart(s: Session) =
       s.hsLastProbe = epochTime()
   of spPriming:
     hsRead(s)
-    if "NIMACSxREADY" in s.hsAcc:
+    if "WKBDRVxREADY" in s.hsAcc:
       s.phase = spReady
       s.pty.tapping = false; s.pty.tap = ""   # jobs own the tap from here
       return

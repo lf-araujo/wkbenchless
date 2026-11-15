@@ -174,7 +174,7 @@ type
   Hook* = proc(app: var App)
   EditMode* = enum emNone, emBlock, emSession
   PaletteMode* = enum pmCommands, pmBuffers, pmFiles, pmThemes, pmOrg, pmRecent,
-                   pmSaveAs, pmExport, pmHistory, pmPrompt, pmDagPending
+                   pmSaveAs, pmExport, pmHistory, pmPrompt, pmPicker
   ExportTarget* = tuple[id, label, cmd: string]   ## palette entry: id -> command
   SearchMode* = enum smFind, smReplace
   SearchField* = enum sfQuery, sfReplace
@@ -213,16 +213,9 @@ var
   gThemes*: seq[AppTheme]                 ## themes the config registers (palette picks one)
   gExtraPaths*: seq[string]               ## dirs to prepend to PATH (config; ~ ok)
   gLoadLoginPath* = true                  ## seed PATH from the login shell at startup
-  gClaudeCmd* = "claude --continue || claude"  ## command the `claude` action runs (config)
   gAgentCmds* = @["claude", "codex", "aider", "gemini", "opencode"]
                                            ## a terminal whose command starts with one
                                            ## of these is an agent tab (config)
-  gClaudeDiffHooks* = true                 ## inject --settings diff-on-edit hooks when
-                                           ## launching claude, so its file edits pop into
-                                           ## this editor's diff pane (config; set false off)
-  gClaudeMod* = true                       ## load the wkb-view Claude Code mod (formulas and
-                                           ## PNGs as pictures, diffs only in this editor's
-                                           ## pane) into claude via --plugin-dir (config)
   gSshPersist* = "600"                    ## seconds an ssh master connection persists
   gRemoteMethods*: Table[string, string]  ## TRAMP-style :dir method -> login command
                                           ## run on the host first (defineRemoteMethod)
@@ -257,8 +250,30 @@ var gPromptChoices*: seq[tuple[id, label: string]]
   ## the selected id to gPromptHandler. Empty = a plain free-text prompt.
 var gStatusCircle*: Color = color(0xb0, 0xb0, 0xb0)  ## status circle: gray=offline
 var gStatusCircleRect*: Rect = rect(0, 0, 0, 0)  ## clickable bounds (set during draw)
-var gDagPendingEntries*: proc(app: App): seq[tuple[id, label: string]]  ## palette items
-var gDagPendingAccept*: proc(app: var App; id: string)  ## palette accept action
+var gStatusCircleClick*: proc(app: var App)  ## run on a click on the status circle
+
+type
+  Picker* = object
+    ## A list picker a package registers (registerPicker) and opens on demand
+    ## (openPicker): the palette shows `entries`, filtered by what is typed,
+    ## and Enter hands the selected id to `accept`.
+    prompt*: string
+    entries*: proc(app: App): seq[tuple[id, label: string]]
+    accept*: proc(app: var App; id: string)
+var gPickers*: Table[string, Picker]
+var gActivePicker*: string   ## the picker pmPicker is showing
+
+proc registerPicker*(id, prompt: string;
+                     entries: proc(app: App): seq[tuple[id, label: string]];
+                     accept: proc(app: var App; id: string)) =
+  gPickers[id] = Picker(prompt: prompt, entries: entries, accept: accept)
+
+proc openPicker*(app: var App; id: string) =
+  ## Show a registered picker in the palette.
+  if id notin gPickers:
+    app.msg = "no picker named " & id; return
+  gActivePicker = id
+  openPalette(app, pmPicker)
 proc registerExport*(id, label, cmd: string) =
   ## Add a target to the Export button's palette ("Export…" opens it).
   gExportTargets.add (id, label, cmd)
@@ -266,6 +281,42 @@ proc openExportPalette*(app: var App) = openPalette(app, pmExport)
 proc setReadingMargin*(ext: string; px: int) =
   ## Side margin (px) for files with this extension (no dot), e.g. "org", "rmd".
   gReadingMargins[ext.toLowerAscii] = px
+type
+  OptionKind* = enum okString, okInt, okBool
+  OptionEntry* = object
+    ## A setting a package declares (registerOption), so the interpreted
+    ## config can set it with setOpt and a reload can roll it back.
+    kind*: OptionKind
+    setStr*: proc(v: string)
+    setInt*: proc(v: int)
+    setBool*: proc(v: bool)
+    save*: proc(): proc()      ## snapshot the value; the result restores it
+var gOptions*: Table[string, OptionEntry]
+
+template registerOption*(name: string; variable: typed) =
+  ## Make a package's global `variable` (string, int or bool) settable from
+  ## config.nims as `setOpt(name, value)`.
+  when variable is string:
+    gOptions[name] = OptionEntry(kind: okString,
+      setStr: proc(v: string) = variable = v,
+      save: proc(): proc() =
+        let old = variable
+        result = proc() = variable = old)
+  elif variable is int:
+    gOptions[name] = OptionEntry(kind: okInt,
+      setInt: proc(v: int) = variable = v,
+      save: proc(): proc() =
+        let old = variable
+        result = proc() = variable = old)
+  elif variable is bool:
+    gOptions[name] = OptionEntry(kind: okBool,
+      setBool: proc(v: bool) = variable = v,
+      save: proc(): proc() =
+        let old = variable
+        result = proc() = variable = old)
+  else:
+    {.error: "registerOption: " & name & " must be a string, int or bool".}
+
 proc registerRepl*(langId: string; spec: ReplSpec) =
   gRepls[langId.toLowerAscii] = spec
 proc defineRemoteMethod*(name, loginCmd: string) =
@@ -1012,9 +1063,10 @@ proc paletteEntries*(app: App): seq[tuple[id, label: string]] =
       if c.id == typed: known = true
     if typed.len > 0 and not known:
       result.add (typed, typed & "    (as typed)")
-  of pmDagPending:
-    if gDagPendingEntries != nil:
-      return gDagPendingEntries(app)
+  of pmPicker:
+    if gActivePicker in gPickers and gPickers[gActivePicker].entries != nil:
+      for e in gPickers[gActivePicker].entries(app):
+        if q.len == 0 or q in e.label.toLowerAscii: result.add e
   of pmExport:
     # registered export targets (docx, notebook-html, ...): id -> command.
     # No match -> still show the list (the query is not a filter here), so the
@@ -1140,16 +1192,17 @@ proc completionAccept*(app: var App) =
   app.msg = "inserted " & label
 
 proc setGhostText*(app: var App; text: string) =
-  ## Set (or clear, with "") the Copilot ghost-text inline completion.
+  ## Set (or clear, with "") the ghost-text inline completion a completion
+  ## provider (a package) offers at the cursor.
   app.ed.ghostText = text
 
 proc ghostAccept*(app: var App) =
-  ## Insert the ghost text (Copilot inline completion) at the cursor.
+  ## Insert the ghost text (inline completion) at the cursor.
   if app.ed.ghostText.len == 0: (app.msg = "no ghost text"; return)
   let t = app.ed.ghostText
   app.ed.ghostText = ""
   app.ed.insertText(t)
-  app.msg = "copilot: accepted"
+  app.msg = "completion accepted"
 
 proc ghostDismiss*(app: var App) =
   app.ed.ghostText = ""
@@ -4003,10 +4056,13 @@ proc nimblePkgSourceDir(): string =
     var best = ""
     var bestT: times.Time
     for kind, path in walkDir(base):
-      if kind == pcDir and lastPathPart(path).startsWith("wkbenchless-") and
-         fileExists(path / "src" / "wkbenchless.nim"):
-        let t = getLastModificationTime(path / "src" / "wkbenchless.nim")
-        if best.len == 0 or t > bestT: best = path; bestT = t
+      if kind != pcDir or not lastPathPart(path).startsWith("wkbenchless-"): continue
+      # nimble flattens src/ into the package dir (wkbenchless.nim at its top)
+      for main in [path / "src" / "wkbenchless.nim", path / "wkbenchless.nim"]:
+        if fileExists(main):
+          let t = getLastModificationTime(main)
+          if best.len == 0 or t > bestT: best = path; bestT = t
+          break
     if best.len > 0: return best
 
 proc resolveBuildDir(): string =
@@ -4016,6 +4072,9 @@ proc resolveBuildDir(): string =
   ## package source dir (installed via a github URL). Falls back to getAppDir()
   ## so the caller's existing "no src -> fail" message still fires if all miss.
   if dirExists(getAppDir() / "src"): return getAppDir()
+  # a nimble install: the binary sits in its package dir, with src/ flattened
+  # beside it (wkbenchless.nim, src/config.nims, wkbbuild.nims, vendor/)
+  if fileExists(getAppDir() / "wkbenchless.nim"): return getAppDir()
   const SourceRoot = currentSourcePath().parentDir.parentDir  # <repo>/src/.. = <repo>
   if dirExists(SourceRoot / ".git") and dirExists(SourceRoot / "src"):
     return SourceRoot
@@ -4044,9 +4103,12 @@ proc recompileConfig*(app: var App) =
     # successful reload re-execs the freshly built binary from the resolved dir.
     let dir = resolveBuildDir()
     if gRebuildCmd.len == 0: gRebuildCmd = detectRebuildCmd()
-    let (outp, code) = runCmd(gRebuildCmd, workingDir = dir)
+    var buildCmd = gRebuildCmd
+    if not fileExists(dir / "src" / "wkbenchless.nim") and fileExists(dir / "wkbenchless.nim"):
+      buildCmd = buildCmd.replace("src/wkbenchless.nim", "wkbenchless.nim")   # nimble layout
+    let (outp, code) = runCmd(buildCmd, workingDir = dir)
     if code != 0:
-      stderr.write("-- recompile FAILED --\n$ " & gRebuildCmd & "\n" & outp & "\n")
+      stderr.write("-- recompile FAILED --\n$ " & buildCmd & "\n" & outp & "\n")
       # surface the first real error line in the status bar
       var firstErr = ""
       for ln in outp.splitLines():
@@ -4104,6 +4166,18 @@ proc userVmConfigPath*(): string =
   if env.len > 0: expandTilde(env)
   else: getConfigDir() / "wkbenchless" / "config.nims"
 
+proc seedVmConfig*(): bool =
+  ## Create config.nims from the built-in template if it does not exist yet.
+  ## True when the file exists afterwards (created now or already there).
+  let p = userVmConfigPath()
+  if fileExists(p): return true
+  try:
+    createDir(p.parentDir)
+    writeFile(p, defaultVmConfigSrc)
+    true
+  except OSError, IOError:
+    false
+
 proc editCompiledConfig*(app: var App) =
   ## Open the compiled config (edit, then M-x rebuild). Looks in
   ## ~/.config/wkbenchless first, seeding it on first use from the source tree's
@@ -4135,12 +4209,9 @@ proc editConfig*(app: var App) =
   let p = userVmConfigPath()
   var note = ""
   if not fileExists(p):
-    try:
-      createDir(p.parentDir)
-      writeFile(p, defaultVmConfigSrc)
-      note = "created " & p & " -- "
-    except OSError, IOError:
+    if not seedVmConfig():
       app.msg = "could not create " & p; return
+    note = "created " & p & " -- "
   app.filePath = p
   app.ed.lang = fileExtToLanguage(".nim")
   app.ed.loadFromFile(p)
@@ -4206,91 +4277,6 @@ proc openTerminal*(app: var App; cmd: string; kind = tkShell; host = "";
   app.sessionHidden = false
   app.focus = "session"
   app.msg = "terminal: " & label
-
-proc claudeSettingsPath*(): string = getCacheDir() / "wkbenchless" / "claude-settings.json"
-
-proc writeClaudeSettings*(): bool =
-  ## Write a `--settings` JSON whose Pre/PostToolUse hooks pop Claude's file
-  ## edits into THIS editor's diff pane by shelling `<self> edit-diff pre|post`.
-  ## Targeting is via the WKB_CTL_* env this instance exports, so the diff lands
-  ## in the launching editor. The self path is single-quoted for the shell and
-  ## JSON-escaped for the file (posix-focused).
-  let selfEsc = getAppFilename().multiReplace(("\\", "\\\\"), ("\"", "\\\""))
-  let pre  = "'" & selfEsc & "' edit-diff pre"
-  let post = "'" & selfEsc & "' edit-diff post"
-  let js =
-    "{\"hooks\":{" &
-    "\"PreToolUse\":[{\"matcher\":\"Edit|Write|MultiEdit\",\"hooks\":[" &
-      "{\"type\":\"command\",\"command\":\"" & pre & "\",\"timeout\":8}]}]," &
-    "\"PostToolUse\":[{\"matcher\":\"Edit|Write|MultiEdit\",\"hooks\":[" &
-      "{\"type\":\"command\",\"command\":\"" & post & "\",\"async\":true,\"timeout\":12}]}]" &
-    "}}"
-  try:
-    createDir(claudeSettingsPath().parentDir)
-    writeFile(claudeSettingsPath(), js)
-    result = true
-  except CatchableError: result = false
-
-proc withClaudeFlag*(cmd, flag: string): string =
-  ## Insert `flag` (already shell-quoted) after each leading `claude` in the
-  ## (possibly `||`-joined) launch command, leaving the rest of each segment
-  ## intact.
-  var parts: seq[string]
-  for seg in cmd.split("||"):
-    var s = seg.strip()
-    if s.startsWith("claude"):
-      s = "claude " & flag & s[len("claude") .. ^1]
-    parts.add s
-  parts.join(" || ")
-
-proc withClaudeSettings*(cmd, settingsPath: string): string =
-  ## Insert `--settings <path>` after each leading `claude` in the launch command.
-  withClaudeFlag(cmd, "--settings " & quoteShell(settingsPath))
-
-# -- the wkb-view Claude Code mod (claude-mod/wkb-view) ------------------------
-# Embedded so a release binary carries it: formulas and PNGs drawn as images in
-# Claude's replies, and edit diffs left to this editor's diff pane. Literal "/"
-# joins, as in wkbdesktop: the `/` operator emits "\" under a cross target.
-const
-  wkbSrcFile = currentSourcePath()
-  claudeModSrc = wkbSrcFile[0 ..< wkbSrcFile.rfind({'/', '\\'})] & "/../claude-mod/wkb-view/"
-  claudeModFiles = [
-    (".claude-plugin/plugin.json", staticRead(claudeModSrc & ".claude-plugin/plugin.json")),
-    ("hooks/hooks.json", staticRead(claudeModSrc & "hooks/hooks.json")),
-    ("hooks/register.tsx", staticRead(claudeModSrc & "hooks/register.tsx")),
-    ("types/index.d.ts", staticRead(claudeModSrc & "types/index.d.ts")),
-    ("README.md", staticRead(claudeModSrc & "README.md"))]
-  claudeModMinVersion = (2, 1, 287)   ## Claude Code's first build with mods
-
-proc claudeModDir*(): string = getCacheDir() / "wkbenchless" / "claude-mod" / "wkb-view"
-
-proc writeClaudeMod*(): string =
-  ## Write the embedded mod to claudeModDir() and return it ("" on failure).
-  ## Unchanged files are left alone: Claude Code reloads a --plugin-dir mod
-  ## whenever its files change.
-  let dir = claudeModDir()
-  try:
-    for (rel, body) in claudeModFiles:
-      let path = dir / rel
-      createDir(path.parentDir)
-      if not fileExists(path) or readFile(path) != body:
-        writeFile(path, body)
-    result = dir
-  except CatchableError: result = ""
-
-var gClaudeVersion: (int, int, int) = (-1, 0, 0)   ## cached `claude --version`
-
-proc claudeSupportsMods*(): bool =
-  ## Whether the claude on PATH is new enough to load a --plugin-dir mod.
-  if gClaudeVersion[0] < 0:
-    gClaudeVersion = (0, 0, 0)
-    let (o, c) = runCmd("claude --version")
-    if c == 0:
-      let v = o.strip().split({' ', '\n'})[0].split('.')
-      if v.len >= 3:
-        try: gClaudeVersion = (parseInt(v[0]), parseInt(v[1]), parseInt(v[2]))
-        except ValueError: discard
-  gClaudeVersion >= claudeModMinVersion
 
 proc showPanel*(app: var App) =
   app.sessionHidden = false; app.focus = "session"; app.msg = "panel shown"
@@ -4527,20 +4513,6 @@ proc registerBuiltins*() =
   defcommand("toggle-vim", "Toggle vim (modal) editing", toggleVim)
   defcommand("terminal", "Open a bash terminal in the bottom panel",
              proc(app: var App) = openTerminal(app, "bash --norc"))
-  defcommand("claude", "Open claude in the bottom panel (continues last chat)",
-             proc(app: var App) =
-               var cmd = gClaudeCmd
-               # Only inject --settings if the hooks file was actually written,
-               # so a failed write can never break the claude launch.
-               if gClaudeDiffHooks and writeClaudeSettings():
-                 cmd = withClaudeSettings(cmd, claudeSettingsPath())
-               # The wkb-view mod: formulas/PNGs as pictures, diffs left to
-               # this editor. Skipped for a claude too old to load mods.
-               if gClaudeMod and claudeSupportsMods():
-                 let modDir = writeClaudeMod()
-                 if modDir.len > 0:
-                   cmd = withClaudeFlag(cmd, "--plugin-dir " & quoteShell(modDir))
-               openTerminal(app, cmd, kind = tkAgent))
   defcommand("show-panel", "Show the bottom panel", showPanel)
   defcommand("toggle-panel", "Show/hide the bottom panel", togglePanel)
   defcommand("rebuild", "Rebuild the app & restart", recompileConfig)
@@ -4548,8 +4520,8 @@ proc registerBuiltins*() =
   defcommand("refresh-objects", "Objects: refresh from session", refreshObjects)
   defcommand("show-help", "Help: for word at cursor", showHelp)
   defcommand("complete", "LSP: complete at cursor", lspComplete)
-  defcommand("ghost-accept", "Copilot: accept the ghost-text completion", ghostAccept)
-  defcommand("ghost-dismiss", "Copilot: dismiss the ghost-text completion", ghostDismiss)
+  defcommand("ghost-accept", "Accept the inline (ghost-text) completion", ghostAccept)
+  defcommand("ghost-dismiss", "Dismiss the inline (ghost-text) completion", ghostDismiss)
   defcommand("toggle-src-edit", "Toggle objects/help (src-edit)", toggleSrcEdit)
   defcommand("toggle-buffer-tabs", "Show/hide buffer tabs in the toolbar", toggleBufferTabs)
   defcommand("toggle-toolbar", "Show/hide the top bar (icons, tabs, menu) for a minimal window", toggleToolbar)

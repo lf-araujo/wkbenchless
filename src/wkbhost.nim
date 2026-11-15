@@ -32,16 +32,21 @@ proc addCorpusRoot*(dir: string) = discard
   ## A folder of manuscripts to index for citation context.
 proc applyTheme*(name: string) = discard
   ## Switch to a registered theme by name.
+proc addChannel*(url: string) = discard
+  ## A package channel: a git repo (or local folder) with a channel.json.
+  ## Any URL git clones works, e.g. keybase://private/<user>/<repo>.
 
 proc setStringOpt(name, value: string) = discard
 proc setIntOpt(name: string; value: int) = discard
 proc setBoolOpt(name: string; value: bool) = discard
 proc setOpt*(name: string; value: string) = setStringOpt(name, value)
-  ## String settings: gClaudeCmd, gTerminalDir, gZoteroDir.
+  ## String settings: gTerminalDir, gZoteroDir, and any a package registers
+  ## (gClaudeCmd with the claude package).
 proc setOpt*(name: string; value: int) = setIntOpt(name, value)
   ## Integer settings: gRemoteLaunchTimeout, gLatexDpi.
 proc setOpt*(name: string; value: bool) = setBoolOpt(name, value)
-  ## Boolean settings: gBufferTabs, gClaudeDiffHooks, gClaudeMod.
+  ## Boolean settings: gBufferTabs, and any a package registers
+  ## (gClaudeDiffHooks, gClaudeMod with the claude package).
 
 # -- editor operations, for commands and hooks -------------------------------
 proc status*(msg: string) = discard
