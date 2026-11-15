@@ -66,10 +66,9 @@ jobs:
 
       # macOS needs no extra deps: uirelays uses the native Cocoa driver.
 
-      # -- Tox tunnel: nim-tuntox + a static c-toxcore/libsodium ---------------
-      # The binaries carry the in-process Tox tunnel (extensions/tox_collab.nim).
-      # config.nims turns it on (-d:wkbTox) when it finds the nim-tuntox
-      # checkout at $WKB_TUNTOX_DIR and toxcore through pkg-config.
+      # -- C toolchain: MSYS2 (Windows), pkg-config (macOS) ---------------------
+      # The Tox tunnel (nim-tuntox + c-toxcore) moved to the wkb-collab package,
+      # which builds it; the editor itself no longer links toxcore.
       - name: Set up MSYS2 (Windows)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
@@ -85,40 +84,6 @@ jobs:
         if: runner.os == 'macOS'
         run: brew list pkgconf >/dev/null 2>&1 || brew install pkgconf
 
-      - name: Fetch nim-tuntox
-        uses: actions/checkout@v4
-        with:
-          repository: lf-araujo/nim-tuntox
-          ref: 81518d92fe711fdf5a4b54092de79ee1adb3261e  # lf-araujo/nim-tuntox master
-          path: nim-tuntox
-
-      - name: Cache toxcore
-        id: toxcache
-        uses: actions/cache@v4
-        with:
-          path: .toxcore
-          key: toxcore-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-toxcore.sh') }}
-
-      - name: Build toxcore (static)
-        if: steps.toxcache.outputs.cache-hit != 'true'
-        run: bash scripts/build-toxcore.sh .toxcore
-
-      - name: Point the build at Tox
-        run: |
-          ws="$GITHUB_WORKSPACE"
-          if command -v cygpath >/dev/null 2>&1; then ws="$(cygpath -m "$ws")"; fi
-          echo "WKB_TUNTOX_DIR=$ws/nim-tuntox" >> "$GITHUB_ENV"
-          if [ "$RUNNER_OS" = Windows ]; then
-            # every MSYS2 login shell resets PKG_CONFIG_PATH; prepend after it
-            echo "export PKG_CONFIG_PATH=\"$(cygpath -u "$ws")/.toxcore/lib/pkgconfig:\$PKG_CONFIG_PATH\"" \
-              > /etc/profile.d/wkb-toxcore.sh
-          else
-            echo "PKG_CONFIG_PATH=$ws/.toxcore/lib/pkgconfig" >> "$GITHUB_ENV"
-          fi
-          echo "WKB_REQUIRE_TOX=1" >> "$GITHUB_ENV"
-          PKG_CONFIG_PATH="$ws/.toxcore/lib/pkgconfig" pkg-config --static --libs toxcore
-
-      # ── Install Nim ────────────────────────────────────────────────────────
       - name: Install Nim
         uses: jiro4989/setup-nim-action@v2
         with:

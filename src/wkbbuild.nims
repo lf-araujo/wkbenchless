@@ -19,22 +19,29 @@ switch("path", wkbSrc)
 ## `import uirelays`, `import uirelays/…`, and `import widgets/…` resolve to it.
 switch("path", wkbSrc & "/vendor/uirelays")
 
-## Packages (folders in the extensions dirs, see src/wkbextensions.nim): each
-## folder and its src/ go on the module path, so a package imports its own
-## modules and the packages it requires by name. Keep the dir rules in step
-## with userExtensionsDir() in wkbextensions.nim.
+## Packages (folders in the user's extensions dir, see src/wkbextensions.nim):
+## each folder and its src/ go on the module path, so a package imports its own
+## modules and the packages it requires by name. Keep the dir rule in step with
+## userExtensionsDir() in wkbextensions.nim.
+##
+## A package that needs build settings (a C library found by pkg-config, a
+## define) ships a `build.nims`. It is run here with `nim e`, with
+## WKB_PKG_DIR (its folder) and WKB_ROOT (this editor's root) in the
+## environment, and prints one directive per line:
+##   wkb-build: path <dir>        wkb-build: define <name>
+##   wkb-build: passC <flag>      wkb-build: passL <flag>
+##   wkb-build: env <KEY>=<value> (for tools the compile runs, e.g. pkg-config)
+##   wkb-build: error <message>   (stop the build with this message)
+## Other output is ignored. Only enabled packages (no leading `_`) run.
 block:
-  var extDirs = @[wkbRoot & "/extensions"]
-  if getEnv("WKB_EXTENSIONS_DIR").len > 0:
-    extDirs.add getEnv("WKB_EXTENSIONS_DIR")
-  else:
+  var extDir = getEnv("WKB_EXTENSIONS_DIR")
+  if extDir.len == 0:
     let base =
       if defined(windows): getEnv("APPDATA")
       elif getEnv("XDG_CONFIG_HOME").len > 0: getEnv("XDG_CONFIG_HOME")
       else: getEnv("HOME") & "/.config"
-    if base.len > 0: extDirs.add base & "/wkbenchless/extensions"
-  for extDir in extDirs:
-    if not dirExists(extDir): continue
+    if base.len > 0: extDir = base & "/wkbenchless/extensions"
+  if extDir.len > 0 and dirExists(extDir):
     # `ls`, not listDirs: listDirs skips symlinked folders, and a symlinked
     # working copy is how a package is developed in place
     for raw in gorge("ls -1 " & quoteShell(extDir) & " 2>/dev/null").splitLines:
@@ -44,6 +51,28 @@ block:
       if not dirExists(pkg): continue
       switch("path", pkg)
       if dirExists(pkg & "/src"): switch("path", pkg & "/src")
+      if fileExists(pkg & "/build.nims"):
+        putEnv("WKB_PKG_DIR", pkg)
+        putEnv("WKB_ROOT", wkbRoot)
+        let (outp, code) = gorgeEx(quoteShell(getCurrentCompilerExe()) &
+          " e --hints:off --verbosity:0 " & quoteShell(pkg & "/build.nims"))
+        if code != 0:
+          raise newException(OSError, leaf & "/build.nims failed:\n" & outp)
+        for line in outp.splitLines:
+          if not line.startsWith("wkb-build: "): continue
+          let d = line["wkb-build: ".len .. ^1].strip
+          let sp = d.find(' ')
+          let (kind, value) = if sp < 0: (d, "") else: (d[0 ..< sp], d[sp + 1 .. ^1].strip)
+          case kind
+          of "path": switch("path", value)
+          of "define": switch("define", value)
+          of "passC": switch("passC", value)
+          of "passL": switch("passL", value)
+          of "env":
+            let eq = value.find('=')
+            if eq > 0: putEnv(value[0 ..< eq], value[eq + 1 .. ^1])
+          of "error": raise newException(OSError, leaf & ": " & value)
+          else: echo "wkbenchless: ", leaf, "/build.nims: unknown directive: ", d
 
 ## Linux renders on the GPU by default: FigDraw (OpenGL) drawing into a siwin
 ## window -- native Wayland on a Wayland session, X11 otherwise -- with text
@@ -65,80 +94,6 @@ when defined(linux) and not defined(wkbX11) and
 ## `-d:wkbNoMatter` leaves SynEdit's own tokenizers.
 when not defined(wkbNoMatter):
   switch("define", "wkbMatter")
-
-## nim-tuntox (the sibling checkout of github.com/lf-araujo/nim-tuntox) is the
-## in-process Tox tunnel behind extensions/tox_collab.nim. A released build
-## would `requires "nim-tuntox"` instead of this path. Its toxcore binding
-## asks pkg-config for c-toxcore at compile time, so make the usual installs
-## visible even when the shell that launched the editor didn't export
-## PKG_CONFIG_PATH (M-x rebuild re-execs the compiler in-process).
-## The checkout is found at $WKB_TUNTOX_DIR, beside this one, or as an
-## installed nimble package (`nimble install` in nim-tuntox -> ~/.nimble/pkgs2/
-## tuntox-*). The last one is what keeps the tunnel in builds that run away from
-## the source tree: `nimble install` (a copy under ~/.nimble/buildtemp) and C-c r
-## rebuilding a nimble-installed editor in its pkgs2 dir.
-proc tuntoxSrc(dir: string): string =
-  ## The dir holding tuntox.nim for a checkout (src/) or an installed package.
-  if fileExists(dir & "/src/tuntox.nim"): dir & "/src"
-  elif fileExists(dir & "/tuntox.nim"): dir
-  else: ""
-let tuntoxDir = block:
-  var found = ""
-  if getEnv("WKB_TUNTOX_DIR").len > 0: found = getEnv("WKB_TUNTOX_DIR")
-  elif tuntoxSrc(wkbRoot & "/../nim-tuntox").len > 0:
-    found = wkbRoot & "/../nim-tuntox"
-  else:
-    let nimbleDir = if getEnv("NIMBLE_DIR").len > 0: getEnv("NIMBLE_DIR")
-                    else: getHomeDir() & ".nimble"
-    # several installs (each `nimble install` of a changed checkout adds a
-    # new tuntox-<ver>-<hash> dir): take the most recently installed one
-    var newest = ""
-    for d in listDirs(nimbleDir & "/pkgs2"):
-      if d.extractFilename.startsWith("tuntox-") and tuntoxSrc(d).len > 0:
-        let stamp = gorge("stat -f %m " & quoteShell(d) & " 2>/dev/null || stat -c %Y " &
-                          quoteShell(d))
-        if newest.len == 0 or stamp.strip.parseInt > newest.parseInt:
-          newest = stamp.strip; found = d
-  if found.len == 0: found = wkbRoot & "/../nim-tuntox"   # for the error text
-  found
-let tuntoxPath = tuntoxSrc(tuntoxDir)
-if tuntoxPath.len > 0: switch("path", tuntoxPath)
-var pcFound = ""   # set below; a putEnv only reaches commands after this script
-block:
-  if getEnv("PKG_CONFIG_PATH").len == 0:
-    for pc in [getHomeDir() & ".local/lib64/pkgconfig",
-               getHomeDir() & ".local/lib/pkgconfig",
-               tuntoxDir & "/vendor/lib64/pkgconfig"]:
-      # skip a .pc whose prefix is not on this machine (the vendored
-      # toxcore is a Linux build; on macOS brew's pkg-config finds toxcore)
-      let tox = pc & "/toxcore.pc"
-      if fileExists(tox):
-        var prefix = ""
-        for line in readFile(tox).splitLines:
-          if line.startsWith("prefix="): prefix = line[7 .. ^1]
-        if prefix.len > 0 and not dirExists(prefix): continue
-      if dirExists(pc):
-        putEnv("PKG_CONFIG_PATH", pc)   # for the compile (tuntox asks pkg-config)
-        pcFound = pc
-        break
-## The Tox tunnel is built (`wkbTox`) when nim-tuntox AND a pkg-config-visible
-## toxcore are both here; without them collab is LAN / host:port only
-## (src/wkbtox.nim). CI and release.yml provide both (scripts/build-toxcore.sh)
-## and set WKB_REQUIRE_TOX=1, so a build that lost the tunnel fails instead of
-## shipping without it. On macOS the tunnel is required by default (brew
-## install toxcore pkg-config; nimble install in nim-tuntox). -d:wkbNoTox
-## leaves it out on any platform.
-when not defined(wkbNoTox):
-  let pcEnv = if pcFound.len > 0 and not defined(windows):
-                "PKG_CONFIG_PATH=" & quoteShell(pcFound) & " " else: ""
-  if tuntoxPath.len > 0 and
-     gorgeEx(pcEnv & "pkg-config --exists toxcore").exitCode == 0:
-    switch("define", "wkbTox")
-  elif defined(macosx) or getEnv("WKB_REQUIRE_TOX") == "1":
-    raise newException(OSError, "the Tox tunnel is required on this build " &
-      "but unavailable: need nim-tuntox (at " & tuntoxDir & ", $WKB_TUNTOX_DIR, " &
-      "or `nimble install` it) and toxcore via pkg-config (PKG_CONFIG_PATH=" &
-      getEnv("PKG_CONFIG_PATH") & "). Build with -d:wkbNoTox to leave it out.")
 
 ## User config: ~/.config/wkbenchless/wkbconfig.nim (XDG_CONFIG_HOME, or
 ## %APPDATA% on Windows) is compiled in place of src/wkbconfig.nim when it exists,
@@ -185,14 +140,6 @@ block:
     else:
       echo "note: no Nim compiler sources at " & nimSrc &
         "; building without the interpreted config (set WKB_NIM_SRC)"
-
-## zippy (pure-Nim zip, dependency-free) vendored in-tree -- the org-tracked
-## extension uses it to embed the canonical .org into the exported .docx as a
-## conformant OPC package (no python / shell `zip` needed). Carries one local
-## patch (write a classic non-ZIP64 archive when it fits -- pandoc cannot
-## re-import ZIP64 docx); offered upstream as treeform/zippy#3 -- drop the
-## vendored copy once that merges and a release carries it.
-switch("path", wkbSrc & "/vendor/zippy")
 
 ## pixie (pure-Nim 2D graphics) is a nimble dependency ("pixie == 6.1.0" in
 ## wkbenchless.nimble), fetched with `nimble install` -- it was vendored only

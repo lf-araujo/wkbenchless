@@ -2,7 +2,7 @@
 
 import std/os
 
-version       = "0.5.4"
+version       = "0.6.0"
 author        = "Luis F. Araujo"
 description   = "A native, deeply Nim-configurable literate editor: org-babel, LSP, interactive REPL sessions, org-src fontification -- a workbench-less alternative to heavier IDEs."
 license       = "MIT"
@@ -16,7 +16,6 @@ requires "checksums"        # sha1/md5, extracted out of the stdlib (std/sha1, s
 requires "https://github.com/elcritch/matter >= 0.6.2"
 requires "https://github.com/fox0430/reni >= 0.2.0"
 requires "unicodedb >= 0.14.1"
-requires "https://github.com/lf-araujo/nim-tuntox"  # the Tox tunnel; only built where pkg-config finds c-toxcore
 # uirelays is vendored in src/vendor/uirelays (patched for inline images), so
 # there is no external UI dependency to fetch -- config.nims puts it on the path.
 when defined(linux):

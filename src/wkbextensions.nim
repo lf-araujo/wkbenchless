@@ -16,12 +16,10 @@
 ## Names starting with `_` or `.` are skipped, so renaming a package folder
 ## to `_name` disables it.
 ##
-## Directories scanned, later winning over earlier for the same name:
-##   * <checkout>/extensions -- beside src/, when building from a checkout
-##     (bundled extensions; they move out into packages);
-##   * the user's ~/.config/wkbenchless/extensions (XDG_CONFIG_HOME, or
-##     %APPDATA% on Windows; WKB_EXTENSIONS_DIR overrides it) -- the one a
-##     nimble-installed editor uses, since nimble installs src/ only.
+## The one directory scanned is the user's ~/.config/wkbenchless/extensions
+## (XDG_CONFIG_HOME, or %APPDATA% on Windows; WKB_EXTENSIONS_DIR overrides it).
+## The editor bundles no extensions: they are packages (see wkbpkg.nim), and a
+## working copy is developed in place by symlinking it into that directory.
 ## wkbbuild.nims puts each package folder (and its src/) on the module path,
 ## so packages import each other and their own modules by name.
 
@@ -43,11 +41,10 @@ macro genLoadExtensions(): untyped =
   ## module, plus a `loadExtensions(app)` calling each one's `extend(app)`.
   ## Aliases (wkbpkg_N, wkbext_N) keep folder names like `wkb-collab` legal and
   ## two same-named modules apart.
-  const here = currentSourcePath()
   var loose: seq[(string, string)]           # (module name, file)
   var pkgs: seq[PkgMeta]
   var pkgRoot: seq[string]                   # extensions dir of pkgs[i]
-  for dir in [here.parentDir.parentDir & "/extensions", userExtensionsDir()]:
+  for dir in [userExtensionsDir()]:
     if dir.len == 0 or not dirExists(dir): continue
     let listing = staticExec("ls -1 " & quoteShell(dir) & " 2>/dev/null")
     for raw in listing.splitLines():
