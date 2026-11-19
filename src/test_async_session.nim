@@ -3,7 +3,7 @@
 ## get a placeholder that the finished run replaces.
 ##   nim c -r --hints:off src/test_async_session.nim
 
-import std/[strutils, times]
+import std/[strutils, times, tables]
 from std/os import findExe
 from std/os as stdos import nil
 template sleep(ms: int) = stdos.sleep(ms)
@@ -119,4 +119,38 @@ let txt2 = app.ed.fullText()
 doAssert "]:\n: one" in txt2 and "]:\n: two" in txt2, txt2
 doAssert txt2.count("#+RESULTS[") == 2, txt2
 echo "run-all ok: ", reply
+
+# a placeholder no live job owns (a stopped run, or saved by an earlier editor)
+# does not block the block: it runs and its results replace the placeholder
+app.ed.setText("""* Notebook
+
+#+begin_src bash :session t
+echo three
+#+end_src
+
+#+RESULTS:
+""" & runningPrefix & "999]\n")
+app.ed.gotoLine(4, 0)
+app.lastJobIds.setLen(0)
+babelExecute(app)
+doAssert app.lastJobIds.len == 1, app.msg
+let t4 = epochTime()
+while runningJobsLabel(app).len > 0 and epochTime() - t4 < 20:
+  discard pollJobs(app)
+  sleep(10)
+let txt3 = app.ed.fullText()
+doAssert runningPrefix notin txt3 and "]:\n: three" in txt3, txt3
+echo "stale placeholder ok"
+
+# Ctrl+Enter in a block without :session uses the #+PROPERTY header-args
+# session (both "header-args:bash" and the "header-args bash" spacing)
+for prop in ["#+PROPERTY: header-args:bash :session hs1",
+             "#+PROPERTY: header-args bash :session hs2 :results output"]:
+  let toks = strutils.splitWhitespace(prop)
+  let want = "bash/" & toks[toks.find(":session") + 1]
+  app.ed.setText(prop & "\n\n#+begin_src bash\necho x\n#+end_src\n")
+  app.ed.gotoLine(4, 0)
+  runLine(app)
+  doAssert app.sessions.hasKey(want), prop & " -> " & app.msg
+echo "property session ok"
 echo "ALL OK"

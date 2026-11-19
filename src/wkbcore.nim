@@ -1266,7 +1266,7 @@ proc codeComplete(code: string): bool =
 # Defined later in this module; forward-declared so runLine can resolve the
 # enclosing src block's language and :session.
 proc findBlockAt(app: App; cur: int): tuple[b, e: int; header: string]
-proc headerLangSession(header: string): (string, string)
+proc headerLangSession(app: App; header: string): (string, string)
 
 proc runTarget(app: var App): tuple[lang, session: string; stopAt: int; ok: bool] =
   ## Where Ctrl+Enter sends, and how far a multi-line statement may be gathered:
@@ -1279,7 +1279,7 @@ proc runTarget(app: var App): tuple[lang, session: string; stopAt: int; ok: bool
   result.stopAt = app.ed.getLineCount()
   let blk = findBlockAt(app, app.ed.currentLine)
   if blk.b >= 0:                                   # 1. in a src block
-    let (l, s) = headerLangSession(blk.header)
+    let (l, s) = headerLangSession(app, blk.header)
     if l.len > 0 and gRepls.hasKey(l.toLowerAscii):
       return (l.toLowerAscii, s, blk.e, true)      # stop at #+end_src / closing fence
   if app.docLang.len > 0 and gRepls.hasKey(app.docLang.toLowerAscii):
@@ -2728,16 +2728,24 @@ proc rmdChunkClose(line: string): bool =
   let s = strutils.strip(line)
   (s.startsWith("```") or s.startsWith("~~~")) and s[3 .. ^1].strip.len == 0
 
-proc headerLangSession(header: string): (string, string) =
+proc headerLangSession(app: App; header: string): (string, string) =
+  ## Language and session of a src block / Rmd chunk header.  An org block
+  ## without `:session` takes the document's `#+PROPERTY: header-args` default,
+  ## as babel (and C-c C-c) does, before falling back to "default".
   let hdr = strutils.strip(header)
   if hdr.toLowerAscii.startsWith("#+begin_src"):
     let parts = strutils.splitWhitespace(hdr)
     let lang = if parts.len >= 2: parts[1] else: ""
-    var sess = "default"
+    var sess = ""
     var k = 2
     while k < parts.len:
       if parts[k] == ":session" and k + 1 < parts.len: sess = parts[k + 1]
       inc k
+    if sess.len == 0 and lang.len > 0:
+      let defs = headerArgTokens(app, lang)
+      for j in 0 ..< defs.len - 1:
+        if defs[j] == ":session": sess = defs[j + 1]   # last one wins (lang-specific)
+    if sess.len == 0: sess = "default"
     (lang, sess)
   else:
     # Rmd chunk header: ```{lang, opt=val, ...} / ~~~{lang ...}. The language is
@@ -2786,7 +2794,7 @@ const blockSentinel = "#--- wkbenchless block "
 proc srcEditEnter(app: var App; sessionWide: bool) =
   let cb = findBlockAt(app, app.ed.currentLine)
   if cb.b < 0: app.msg = "not in a src block"; return
-  let (lang, sess) = headerLangSession(cb.header)
+  let (lang, sess) = headerLangSession(app, cb.header)
   let total = app.ed.getLineCount()
   app.editRanges = @[]
   if not sessionWide:
@@ -2799,7 +2807,7 @@ proc srcEditEnter(app: var App; sessionWide: bool) =
       let low = strutils.strip(app.ed.getLineText(i)).toLowerAscii
       if low.startsWith("#+begin_src") or rmdChunkOpen(low):
         let isRmd = rmdChunkOpen(low)
-        let (l2, s2) = headerLangSession(strutils.strip(app.ed.getLineText(i)))
+        let (l2, s2) = headerLangSession(app, strutils.strip(app.ed.getLineText(i)))
         var e2 = -1
         for j in i + 1 ..< total:
           let lj = strutils.strip(app.ed.getLineText(j)).toLowerAscii
@@ -3680,14 +3688,23 @@ proc babelExecuteImpl(app: var App; force: bool) =
 
   # A block whose previous run is still going keeps its placeholder: queuing it
   # again would overwrite that line and leave the first run nowhere to land.
+  # Only a placeholder this editor is still waiting on counts: one left by a
+  # stopped run, a crash or an earlier editor (saved to disk) has no job, so
+  # the block runs and the new results replace it.
   var p = e + 1
   while p < total and strutils.strip(app.ed.getLineText(p)).len == 0: inc p
   let hasResults = p < total and
     strutils.strip(app.ed.getLineText(p)).toLowerAscii.startsWith("#+results")   # also #+RESULTS[hash]:
   if hasResults and p + 1 < total and app.ed.getLineText(p + 1).startsWith(runningPrefix):
-    app.msg = "block already running (" &
-              strutils.strip(app.ed.getLineText(p + 1)).strip(chars = {':', ' ', '[', ']'}) & ")"
-    return
+    let ph = strutils.strip(app.ed.getLineText(p + 1))
+    var live = false
+    for aj in app.jobs:
+      if aj.kind == jkBlock and not aj.applied and aj.filePath == app.filePath and
+         strutils.strip(aj.placeholder) == ph:
+        live = true; break
+    if live:
+      app.msg = "block already running (" & ph.strip(chars = {':', ' ', '[', ']'}) & ")"
+      return
 
   # Content hash (org blocks; Rmd chunks keep plain results): code + header args
   # + the hashes of its :depends/:var dependencies, stored in #+RESULTS[hash].
