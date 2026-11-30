@@ -70,7 +70,7 @@ jobs:
         run: nimble install -d -y
 
       # The same flags release.yml ships with (Windows: a GUI-subsystem app).
-      - name: Build wkbenchless + wkbctl
+      - name: Build wkbenchless
         run: |
           set -e
           GUI=""

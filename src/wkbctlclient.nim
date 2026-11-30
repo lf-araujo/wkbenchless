@@ -1,6 +1,5 @@
-## Control-socket client behind `wkbenchless ctl <verb>` (and `wkbctl`, which
-## is the same binary under another name: a symlink the editor puts on its
-## terminals' PATH) -- shipping just `wkbenchless` is enough. Loopback TCP (127.0.0.1), cross-platform (works on Windows too).
+## Control-socket client behind `wkbenchless ctl <verb>` -- shipping just
+## `wkbenchless` is enough. Loopback TCP (127.0.0.1), cross-platform (works on Windows too).
 ##
 ## Reads <cache>/wkbenchless/control.port ("port\ntoken"), connects, and sends
 ## "token\n<request>"; the token authenticates to the running editor.
@@ -198,7 +197,7 @@ proc resolveCoords(file: string; port: var int; token: var string): string =
   if envPort.len > 0 or live.len > 1:
     var w = ""
     discard request(c.port, c.token, "where", w)
-    stderr.writeLine "wkbctl: " & (if envPort.len > 0: "the editor this shell came from no longer answers; " else: "") &
+    stderr.writeLine "wkbenchless ctl: " & (if envPort.len > 0: "the editor this shell came from no longer answers; " else: "") &
       "using " & (if live.len > 1: $live.len & " running editors -> " else: "") &
       w.split(':')[0].extractFilename & "  (pick one with --file PATH)"
   port = c.port; token = c.token

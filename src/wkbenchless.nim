@@ -23,7 +23,7 @@ when defined(wkbVmConfig): import wkbvmconfig
 import wkbdesktop
 import wkbpty
 import wkbctrl
-import wkbctlclient       # so `wkbenchless ctl <verb>` == the wkbctl client
+import wkbctlclient       # `wkbenchless ctl <verb>`: the control client
 import nimhost            # `wkbenchless nim-host`: the warm nimteractive session
 import std/[os, tables, strutils, math, sets]
 from std/times import epochTime   # blink pacing for the redraw gate
@@ -814,20 +814,18 @@ when defined(wkbMatter):
   import wkbmatter
 
 proc main() =
-  # Multi-call binary: `wkbenchless ctl <verb...>` -- or the binary invoked as
-  # `wkbctl` (e.g. via a symlink) -- runs the control client and exits, so
-  # shipping just `wkbenchless` is enough. Checked before any GUI init.
+  # Multi-call binary: `wkbenchless ctl <verb...>` runs the control client and
+  # exits, so shipping just `wkbenchless` is enough. Checked before any GUI init.
   block ctlDispatch:
     let params = commandLineParams()
     let asCtl = params.len > 0 and params[0] == "ctl"
-    let invoked = extractFilename(paramStr(0)).changeFileExt("")
     if params.len > 0 and params[0] == "edit-diff":   # Claude Code hook entry point
       quit(editDiff(params[1 .. ^1]))
     if params.len > 0 and params[0] == "nim-host":    # warm `nimteractive` session
       quit(nimHost())
     if params.len > 0 and params[0] == "install-desktop":   # icon + launcher (Linux)
       quit(installDesktop())
-    if asCtl or invoked == "wkbctl":
+    if asCtl:
       when defined(windows):
         # A GUI-subsystem exe has no console; attach the parent terminal's so
         # `ctl` output (blocks / buffer / …) is visible when run from a shell.
@@ -838,7 +836,7 @@ proc main() =
         if attachConsole(0xFFFFFFFF'u32) != 0:      # ATTACH_PARENT_PROCESS
           discard freopen("CONOUT$", "w", stdout)
           discard freopen("CONOUT$", "w", stderr)
-      quit(ctlClient(if asCtl: params[1 .. ^1] else: params))
+      quit(ctlClient(params[1 .. ^1]))
 
   var screen = createWindow(960, 700)
   setWindowTitle("wkbenchless")
@@ -947,7 +945,7 @@ proc main() =
     laySrc   = parseLayout(layoutSrcStr(paneSessionH, paneRightW, paneObjectsH))
   var toolbarMenuOpen = false             # the header [☰] menu is showing
   var toolbarMenuX = 0                    # its right edge (menu grows left from here)
-  var ctrl = startControl()              # control socket for wkbctl / agents
+  var ctrl = startControl()              # control socket for `wkbenchless ctl` / agents
   let termGridPath = getTempDir() / "wkbenchless-termgrid"
   var termRepaintFrames = 0              # fallback nudge if no grid snapshot exists
   block:                                 # adopt sessions/terminals from a hot reload
@@ -1043,7 +1041,7 @@ proc main() =
     if not app.sessionHidden and epochTime() - lastJobTick >= 1.0 and
        runningJobsLabel(app).len > 0:
       needRedraw = true; lastJobTick = epochTime()    # tick the job strip's clock
-    if poll(ctrl, app): needRedraw = true     # a wkbctl / agent request touched state
+    if poll(ctrl, app): needRedraw = true     # a ctl / agent request touched state
     # Document history: snapshot when the user PAUSES with unsaved edits -- a
     # moment they stopped, not a dumb timer tick.
     if app.filePath.len > 0 and app.ed.changed:

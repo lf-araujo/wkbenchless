@@ -8,7 +8,7 @@ name: Build and release binaries
 #   * Linux   -- uirelays X11 driver + POSIX PTY (openpt/fork).
 #   * macOS   -- native Cocoa driver + POSIX PTY. No XQuartz needed.
 #   * Windows -- winapi UI driver + a ConPTY terminal (CreatePseudoConsole).
-#     The control socket is loopback TCP, so `wkbctl` / agent control work
+#     The control socket is loopback TCP, so `wkbenchless ctl` / agent control work
 #     here too; only the hot-reload fd-handoff is POSIX-only (C-c r rebuilds
 #     and restarts without carrying sessions over).
 # `fail-fast: false` still lets the other platforms publish if one regresses.
@@ -98,7 +98,7 @@ jobs:
       - name: Build wkbenchless
         run: |
           # One binary per platform: `wkbenchless ctl <verb>` is the control
-          # client (the editor puts a `wkbctl` symlink on its terminals' PATH).
+          # client (the editor puts its own folder first on its terminals' PATH).
           # On Windows the editor is a GUI-subsystem app (no console window).
           GUI=""
           # Windows links static (toxcore's pthreads, libgcc): one .exe, no DLLs.

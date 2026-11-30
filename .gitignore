@@ -7,7 +7,6 @@ toolchain/
 /wkbenchless
 *.insyncdl
 .~*
-/wkbctl
 scratch.nim
 # compiled probes/spikes -- keep the sources, not the binaries
 debug/*

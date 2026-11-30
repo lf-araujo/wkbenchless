@@ -1,15 +1,15 @@
-## wkbagent -- wkbctl verbs for coding agents (3code / Claude Code in the
+## wkbagent -- wkbenchless ctl verbs for coding agents (3code / Claude Code in the
 ## terminal panel): the useful parts of nimlangserver's MCP tool set -- which is
 ## nimsuggest underneath -- plus session-panel runners, so an agent can locate
 ## symbols, check and build without reading whole files or spawning invisible
 ## shells.
 ##
 ## Symbol intelligence (a persistent `nimsuggest --v3 --autobind` per project):
-##   wkbctl symbols [file]                      outline: "line: kind name"
-##   wkbctl find-symbol <query>                 project-wide: "path:line: kind name"
-##   wkbctl references <file> <line> [word|col] usages + definition: "path:line:col"
-##   wkbctl def <file> <line> [word|col]         definition site(s)
-##   wkbctl type-def <file> <line> [word|col]    type definition site(s)
+##   wkbenchless ctl symbols [file]                      outline: "line: kind name"
+##   wkbenchless ctl find-symbol <query>                 project-wide: "path:line: kind name"
+##   wkbenchless ctl references <file> <line> [word|col] usages + definition: "path:line:col"
+##   wkbenchless ctl def <file> <line> [word|col]         definition site(s)
+##   wkbenchless ctl type-def <file> <line> [word|col]    type definition site(s)
 ## A position is "line + word" (or a 1-based column); the word may be omitted
 ## when the line has a single identifier. First use on a project spawns
 ## nimsuggest and its analysis warms in the background -- queries answer
@@ -17,11 +17,11 @@
 ##
 ## Run / check / build -- queued in the bash session, so they show in the
 ## panel and the editor returns to the terminal tab when the job finishes:
-##   wkbctl check [file]                        nim check + "check: ok|FAILED"
-##   wkbctl check-project [main.nim]             nim check on the project's main file
-##   wkbctl build [nim c args...]               project build + "build: ok|FAILED"
-##   wkbctl sh [session] < code                  bash in the session panel
-##   wkbctl nim-run < code                       scratch.nim -> nim r (project paths apply)
+##   wkbenchless ctl check [file]                        nim check + "check: ok|FAILED"
+##   wkbenchless ctl check-project [main.nim]             nim check on the project's main file
+##   wkbenchless ctl build [nim c args...]               project build + "build: ok|FAILED"
+##   wkbenchless ctl sh [session] < code                  bash in the session panel
+##   wkbenchless ctl nim-run < code                       scratch.nim -> nim r (project paths apply)
 
 import wkbcore
 import std/[os, osproc, strutils, net, nativesockets, sequtils, times, streams, tables,
@@ -394,7 +394,7 @@ proc vNimRun(app: var App; args: seq[string]; body: string): string =
 # `wkbenchless nim-host` (see src/nimhost.nim + the subcommand dispatch in
 # wkbenchless.nim), which drives the vendored warm engine (src/nimsession.nim,
 # from lf-araujo/nimteractive). It speaks the session's own RUN/BOR/END text
-# protocol directly, so org `#+begin_src nimteractive` blocks, `wkbctl eval
+# protocol directly, so org `#+begin_src nimteractive` blocks, `wkbenchless ctl eval
 # nimteractive` and `nim-run` all get the fast warm path (each eval only
 # delta-recompiles the growing script). Registered as `nimteractive` to keep
 # it distinct from a plain compiled `nim` block.
@@ -414,9 +414,9 @@ proc registerNimSession() =
   registerRepl("nimteractive", spec)
 
 proc vHelp(app: var App; args: seq[string]; body: string): string =
-  ## `wkbctl help`: every extension-registered verb, one line each -- the
+  ## `wkbenchless ctl help`: every extension-registered verb, one line each -- the
   ## running editor is the source of truth, so agents never rely on stale docs.
-  result = "agent verbs (run `wkbctl` with no args for the built-in list):\n"
+  result = "agent verbs (run `wkbenchless ctl` with no args for the built-in list):\n"
   for name in toSeq(gCtlVerbs.keys).sorted:
     result.add "  " & name &
       (if gCtlVerbHelp.hasKey(name): "  --  " & gCtlVerbHelp[name] else: "") & "\n"

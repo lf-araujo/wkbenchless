@@ -143,7 +143,7 @@ type
     reloadPending*: bool                  ## recompile done -> host snapshots + re-execs
     reloadBin*, reloadFile*: string       ## the freshly built binary + file to reopen
     reloadLine*: int                      ## cursor line to restore
-    # two-pane diff view (Claude/agents push a before/after via wkbctl)
+    # two-pane diff view (Claude/agents push a before/after via wkbenchless ctl)
     diffActive*: bool
     diffTitle*: string
     diffL*, diffR*: seq[string]           ## aligned old / new lines
@@ -327,11 +327,11 @@ proc defineRemoteMethod*(name, loginCmd: string) =
   gRemoteMethods[name] = loginCmd
 type CtlVerbProc* = proc(app: var App; args: seq[string]; body: string): string
 var
-  gCtlVerbs*: Table[string, CtlVerbProc]  ## extra `wkbctl` verbs (extensions register)
-  gCtlVerbHelp*: Table[string, string]     ## verb -> one-line usage, for `wkbctl help`
+  gCtlVerbs*: Table[string, CtlVerbProc]  ## extra `wkbenchless ctl` verbs (extensions register)
+  gCtlVerbHelp*: Table[string, string]     ## verb -> one-line usage, for `wkbenchless ctl help`
 proc registerCtlVerb*(name, help: string; handler: CtlVerbProc) =
   ## Extensions add control-socket verbs; wkbctrl dispatches unknown verbs here.
-  ## `help` is surfaced by `wkbctl help` so agents can discover verbs at runtime.
+  ## `help` is surfaced by `wkbenchless ctl help` so agents can discover verbs at runtime.
   gCtlVerbs[name.toLowerAscii] = handler
   gCtlVerbHelp[name.toLowerAscii] = help
 proc addHook*(name: string; h: Hook) =
@@ -3510,7 +3510,7 @@ proc runningJobsLabel*(app: App): string =
 proc jobStrip*(app: App): string =
   ## Session-panel tab-bar text: what is running (label, session, elapsed) and
   ## how many runs wait behind it -- so runs queued from anywhere (C-c C-c,
-  ## `wkbctl`, an agent) are visible while they work, even when silent.
+  ## `wkbenchless ctl`, an agent) are visible while they work, even when silent.
   var queued = 0
   var running: seq[string]
   for aj in app.jobs:

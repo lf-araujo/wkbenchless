@@ -7,7 +7,7 @@ author        = "Luis F. Araujo"
 description   = "A native, deeply Nim-configurable literate editor: org-babel, LSP, interactive REPL sessions, org-src fontification -- a workbench-less alternative to heavier IDEs."
 license       = "MIT"
 srcDir        = "src"
-bin           = @["wkbenchless"]   # `wkbenchless ctl <verb>` drives a running editor (no separate wkbctl)
+bin           = @["wkbenchless"]   # `wkbenchless ctl <verb>` drives a running editor
 
 requires "nim >= 2.0.0"
 requires "pixie == 6.1.0"   # inline image decode (was vendored; never edited locally)

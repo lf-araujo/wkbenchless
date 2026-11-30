@@ -162,31 +162,95 @@ add more with ~addExecPath~.
 next to the binary: ~nimble bundle -- /path/to/zig~ (see
 ~scripts/bundle-toolchain.sh~); Nim uses ~zig cc~ as a hermetic C backend.
 
+* Packages
+
+The editor ships with no extensions. Everything beyond the core (exporters,
+collaboration, Copilot, Claude Code, ...) is a /package/: a git repo installed
+into ~~/.config/wkbenchless/extensions/~ and compiled into the editor on the
+next rebuild, the way Package Control works for Sublime Text.
+
+#+begin_src sh
+M-x package-install         # pick from the channels; installs what it requires, then rebuilds
+M-x package-remove          # refuses while another package needs it
+M-x package-upgrade         # git pull every package, rebuild if anything changed
+M-x package-disable         # keep it installed but out of the build (and package-enable)
+wkbenchless ctl package-list                       # installed, and what the channels offer
+wkbenchless ctl package-install wkb-export --rebuild   # the same from a script or an agent
+#+end_src
+
+A failed rebuild leaves the running editor as it was. From a script, the ctl
+verbs only rebuild with ~--rebuild~, so several changes cost one build.
+
+** Channels
+
+A /channel/ is a git repo (or a local folder) with a ~channel.json~ listing
+packages by name, repo URL and what they require. The public channel,
+[[https://github.com/lf-araujo/wkbenchless-packages][wkbenchless-packages]], is read by default; add more in ~config.nims~ (a later
+channel overrides a same-named package, so a private one can shadow a public
+one):
+
+#+begin_src nim
+addChannel("keybase://team/myteam/wkb-channel")   # any URL git clones
+addChannel("~/src/my-channel")                     # or a folder
+#+end_src
+
+| Package              | What it adds                                                    |
+|----------------------+-----------------------------------------------------------------|
+| wkb-export           | org to notebook HTML, LaTeX PDF and Beamer PDF via pandoc       |
+| wkb-org-tracked      | Word .docx <-> org with tracked changes as CriticMarkup         |
+| wkb-references       | citation context, BibTeX and Zotero lookups                     |
+| wkb-collab           | P2P co-editing over Tox (CRDT), and a channel other packages use |
+| wkb-copilot          | GitHub Copilot ghost-text completion                            |
+| wkb-package-template | a starting point for your own                                   |
+
+** Writing a package
+
+A package is a folder with an entry module defining ~proc extend*(app: var
+App)~ (it gets the whole editor API: ~defcommand~, ~bindkey~, ~addHook~,
+~registerCtlVerb~, ~registerPicker~, ~registerOption~, ...) and an optional
+~package.json~:
+
+#+begin_src json
+{"name": "wkb-mything", "version": "0.1.0", "description": "One line",
+ "kind": "native", "entry": "mything.nim", "requires": ["wkb-collab"]}
+#+end_src
+
+- Internal modules go in ~src/~; each package folder and its ~src/~ are on the
+  module path, so packages import their own modules and each other by name.
+- Packages load after what they require; a missing requirement or a cycle
+  stops the build with a message. ~nim c -d:wkbListExtensions~ prints the order.
+- Nimble libraries go in a ~.nimble~ file (~package-install~ runs ~nimble
+  install -d~). Build settings a C library needs go in ~build.nims~, which
+  prints ~wkb-build: path|define|env|passC|passL|error ...~ lines.
+- Tests in ~tests/test_*.nim~ run with the editor's ~nimble test~ while the
+  package is installed.
+- To develop one in place, symlink its working copy into the extensions folder
+  and ~M-x rebuild~; upgrade skips it and remove only unlinks it. A folder
+  named ~_name~ is disabled.
+
 * Control (~ctl~)
 
 The editor exposes a loopback control socket (127.0.0.1, token-authenticated)
 that drives a running instance — handy for scripts and for agents in the
 embedded terminal. It's built into the binary, so ~wkbenchless ctl <verb>~
 is all you need; the shipped release is a single binary. Inside the editor's
-own terminals ~wkbctl~ works too: the editor puts a ~wkbctl~ symlink to itself
-first on their PATH (in ~~/.cache/wkbenchless/bin~). Elsewhere, and on
-Windows, use ~wkbenchless ctl~; the examples below work with either name.
-Works on Linux/macOS/Windows.
+own terminals the editor's folder is first on PATH, so ~wkbenchless~ there is
+always the running editor. Works on Linux/macOS/Windows.
 
 #+begin_src sh
-wkbctl buffer                          # print the current buffer
-wkbctl blocks                          # list #+begin_src blocks
-echo 'summary(fit)' | wkbctl eval r default    # run code in a live session
-echo TEXT | wkbctl set-buffer          # replace the buffer
-echo TEXT | wkbctl insert 12           # insert before line 12
-echo TEXT | wkbctl replace 3 5         # replace lines 3..5
-wkbctl goto 40                         # move the cursor
-wkbctl run-block 16                    # run the src block at line 16 (writes #+RESULTS)
-wkbctl diff old.txt new.txt "changes"  # show a side-by-side diff
-wkbctl command <name>                  # run any M-x command (echoes its status line)
-wkbctl bib maes 2022                   # search BibTeX -> "key — Author (year). Title"
-wkbctl cite-context <key>              # dossier for a citation: your notes + prose + paper
-wkbctl zotero-search <query>           # search the whole Zotero library (see below)
+wkbenchless ctl buffer                          # print the current buffer
+wkbenchless ctl blocks                          # list #+begin_src blocks
+echo 'summary(fit)' | wkbenchless ctl eval r default    # run code in a live session
+echo TEXT | wkbenchless ctl set-buffer          # replace the buffer
+echo TEXT | wkbenchless ctl insert 12           # insert before line 12
+echo TEXT | wkbenchless ctl replace 3 5         # replace lines 3..5
+wkbenchless ctl goto 40                         # move the cursor
+wkbenchless ctl run-block 16                    # run the src block at line 16 (writes #+RESULTS)
+wkbenchless ctl diff old.txt new.txt "changes"  # show a side-by-side diff
+wkbenchless ctl command <name>                  # run any M-x command (echoes its status line)
+wkbenchless ctl bib maes 2022                   # search BibTeX -> "key — Author (year). Title"
+wkbenchless ctl cite-context <key>              # (wkb-references) a citation: your notes + prose + paper
+wkbenchless ctl zotero-search <query>           # (wkb-references) search the whole Zotero library
 #+end_src
 
 

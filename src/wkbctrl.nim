@@ -1,6 +1,6 @@
 ## Control server: a loopback-TCP socket (127.0.0.1, ephemeral port) the editor
 ## polls (non-blocking, from the main loop -- NO thread) so external tools --
-## `wkbctl`, `wkbenchless ctl <verb>`, or Claude in the terminal -- can drive the
+## `wkbenchless ctl <verb>`, or Claude in the terminal -- can drive the
 ## editor: run code in a live session, read the buffer, show a diff, run a command.
 ##
 ## Protocol (one request per connection; client half-closes after sending):
@@ -26,7 +26,7 @@ type ControlServer* = object
   inbuf*: string
   token*: string
 
-# --- BibTeX search (wkbctl bib <query>) ------------------------------------
+# --- BibTeX search (wkbenchless ctl bib <query>) ------------------------------------
 # Find citation keys without loading the .bib into an agent's context. Returns
 # `key — Author (year). Title` lines. Searches the buffer's own
 # `#+bibliography:` paths plus an optional master set via $WKB_BIB.
@@ -478,31 +478,17 @@ proc writePrivate(path, text: string) =
     when defined(posix): setFilePermissions(path, {fpUserRead, fpUserWrite})
   except CatchableError: discard
 
-proc ctlShimDir*(): string = getCacheDir() / "wkbenchless" / "bin"
-
-proc exportCtlShim() =
-  ## `wkbctl` is this binary under another name (wkbenchless.nim dispatches on
-  ## argv[0]), so there is no separate client to build or install: point a
-  ## `wkbctl` symlink in the cache at the running executable and put its dir
-  ## first on PATH, which terminals and sessions inherit. Windows has no cheap
-  ## symlink, so there it is `wkbenchless ctl <verb>`.
-  when defined(posix):
-    try:
-      let dir = ctlShimDir()
-      let link = dir / "wkbctl"
-      let target = getAppFilename()
-      createDir(dir)
-      if symlinkExists(link) or fileExists(link):
-        if symlinkExists(link) and expandSymlink(link) == target: discard
-        else:
-          removeFile(link)
-          createSymlink(target, link)
-      else:
-        createSymlink(target, link)
-      let path = getEnv("PATH")
-      if dir notin path.split(PathSep):
-        putEnv("PATH", dir & $PathSep & path)
-    except CatchableError: discard
+proc exportSelfOnPath() =
+  ## Put this editor's own folder first on PATH, which its terminals and
+  ## sessions inherit, so `wkbenchless ctl <verb>` there always reaches this
+  ## binary -- also a checkout build that is not on PATH otherwise. Which
+  ## instance it drives comes from WKB_CTL_PORT / WKB_CTL_TOKEN (above).
+  try:
+    let dir = getAppDir()
+    let path = getEnv("PATH")
+    if dir notin path.split(PathSep):
+      putEnv("PATH", dir & $PathSep & path)
+  except CatchableError: discard
 
 proc startControl*(): ControlServer =
   ## Bind a loopback listener; record port+token so clients can find and
@@ -540,7 +526,7 @@ proc startControl*(): ControlServer =
     # terminals (notably the claude PTY) inherit them and target this editor.
     putEnv("WKB_CTL_PORT", $port.int)
     putEnv("WKB_CTL_TOKEN", result.token)
-    exportCtlShim()
+    exportSelfOnPath()
   except CatchableError:
     result = ControlServer()
 
@@ -549,7 +535,7 @@ proc stopControl*() =
   try: removeFile(instancePath()) except CatchableError: discard
 
 proc poll*(cs: var ControlServer; app: var App): bool =
-  ## Service any pending wkbctl / agent request. Returns true if a request was
+  ## Service any pending ctl / agent request. Returns true if a request was
   ## handled (which may have changed the buffer or UI), so the caller can redraw.
   result = false
   if cs.listener == nil: return

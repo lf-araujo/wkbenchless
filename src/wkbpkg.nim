@@ -396,7 +396,7 @@ proc registerPackageCommands*(app: var App) =
     try:
       result = op(rest)
       if "--rebuild" in args: rebuildAfter(a, result)
-      else: result &= "\n(wkbctl rebuild to load the change)"
+      else: result &= "\n(wkbenchless ctl rebuild to load the change)"
     except PkgError, OSError, IOError:
       result = "error: " & getCurrentExceptionMsg()
   registerCtlVerb("package-install", "<name> [--rebuild] -- install a package and what it requires",
