@@ -1,0 +1,157 @@
+#+title: A warm Nim session: design sketch
+#+date: 2026-11-18
+
+* Where the time goes today
+
+=src/nimsession.nim= (vendored nimteractive) evaluates every block by
+*replaying* the session: imports + procs + every previous block + the new
+code are written to one program, compiled with a fresh =nim c --app:lib=,
+loaded with =dlopen= (NimMain runs all top-level statements) and unloaded.
+State "persists" because everything re-runs.
+
+Measured on =cv-cmgm.org= (Nim 2.4.0, the =emit orcidHeader()= block):
+
+| stage                                        | time      |
+|----------------------------------------------+-----------|
+| first compile, cold nimcache                 | 7.7 s     |
+| every later block, warm nimcache             | ~2.6 s    |
+| front end alone (=nim check=)                  | ~2.5-3 s  |
+| running the replayed program                 | ~0 s      |
+| a one-line program, warm                     | 0.8 s     |
+| CV blocks after dropping =std/httpclient=      | ~1.9 s    |
+
+The C side is cached and cheap. The cost is Nim's *front end*: every
+=nim c= run re-analyses all imports from scratch, so a block costs the size
+of its imports, not its own size -- the Julia time-to-first-plot problem.
+Bigger analyses (datamancer, arraymancer, fastsem) pay more on every block.
+
+* Design constraint: no rewriting of the user's globals
+
+Earlier sketches kept state alive by turning a block's top-level =let=/=var=
+into exported globals that later blocks link against. That is the fragile
+part of Nim's hot code reloading (HCR) and of any persistent-image design. This
+sketch keeps the *replay* model for state -- a block's variables are
+re-created by re-running it -- and makes replay cheap instead.
+
+* Stage 1: warm front end (the big win)
+
+Keep one compiler alive per session, as a library inside =nim-host=, instead
+of spawning =nim c= per block.
+
+- *Session start*: build a =ModuleGraph= once, compile the session's imports
+  (=:precompile= block or the first block's imports). Their semantic analysis
+  (generics, macros) stays in memory.
+- *Each block*: the replay program is the main module. Mark it dirty
+  (=graph.markDirty= / =markClientsDirty=, the calls nimsuggest uses) and
+  recompile. Only the main module is re-analysed; imported modules are reused.
+- *Code generation*: C for the main module is emitted; unchanged C files for
+  the imports keep their objects in the nimcache, so the C compiler only sees
+  the small replay module. Link, =dlopen=, run, =dlclose= -- as today.
+- *Expected*: per-block cost falls from "size of imports" to "size of the
+  session's own code" -- roughly the 0.8 s floor, minus process startup.
+
+*Risk (spike first)*: nimsuggest reuses the graph for checking only; it never
+generates code. Whether the C backend can be re-run over a reused graph
+(state in =BModuleList=, per-module codegen caches, generic instances owned by
+imported modules) is unproven. Spike: a 100-line host that compiles
+=import std/[json, strutils]= once, then three replay programs through the
+same graph with C output, timing each and diffing the C against a cold
+=nim c=. If the backend cannot be reused, fall back to *front end warm,
+backend per block*: keep the graph for semantic checks, and serialise only the
+main module's code generation (the cost the table shows is the front end).
+
+* Stage 2: libtcc as the in-memory JIT (small extra win)
+
+Replace "gcc -> link .so -> dlopen" for the replay module with libtcc:
+
+1. Imports and =system= are compiled once by gcc (-O2) into objects; libtcc
+   accepts ELF =.o= / =.a= inputs (=tcc_add_file=), so heavy library code
+   stays optimised.
+2. Per block: =tcc_new=, add those objects, compile the replay module's C
+   from a string (=tcc_compile_string=), =tcc_relocate=, call =NimMain= via
+   =tcc_get_symbol=, then =tcc_delete=. No files, no linker, no =dlopen=.
+3. Native C libraries (SSL, BLAS, R...) resolve against the host process:
+   the host links or =dlopen=s them once (=RTLD_GLOBAL=), libtcc finds them.
+
+Gains milliseconds per block, so it only matters once Stage 1 has removed
+the seconds. Prerequisites: libtcc is not installed here (needs =tinycc=);
+Nim's C output compiles with =--cc:tcc= (supported backend), but Nim's
+={.emit.}= / =header= pragmas in some packages assume gcc/clang and would
+need the gcc path as a fallback. Windows: libtcc exists there too.
+
+* Stage 3: the persistent session (no globals rewriting)
+
+Persistence here means a persistent *process and compiler*, not a persistent
+heap image:
+
+- =nim-host= lives for the whole session (as it does now) and owns the warm
+  graph (Stage 1) and the JIT (Stage 2).
+- Blocks keep replay semantics, so state is always what the code says --
+  no stale image, no hidden globals, redefinition already handled by
+  =withoutShadowed=.
+- *The cost replay still has* is re-executing history. It is ~0 for the CV
+  but real for analyses (reading data, fitting models). Two remedies that fit
+  wkbenchless without touching globals:
+  - =:cache yes= results: wkbenchless already hashes blocks and their
+    =:depends=; a replay could skip re-running an unchanged, cached expensive
+    block by loading its serialised outputs (=marshal= / flatty), as the R
+    path does with =.wkb-cache/<hash>.RData=.
+  - Checkpoints: the user marks a block =:checkpoint t=; its results are
+    serialised once and later replays start from it.
+- Restart = rebuild the graph once (the first-compile cost), then replay as
+  usual.
+
+* Why not FFI in the VM
+
+The old nimteractive ran blocks in NimScript's VM and failed because the VM
+cannot call compiled C. Lifting that limit looks tempting, and it has been
+done -- but it does not give a live Nim session.
+
+** What exists
+- Nim's own VM can call C through libffi: =compiler/evalffi.nim=, enabled by
+  building the compiler with =-d:nimHasLibFFI= and compiling with
+  =--experimental:compiletimeFFI=. The file ships with the 2.2.6 and devel
+  toolchains here; the 2.4.0 toolchain's =compiler/= has no =evalffi.nim= and
+  its =vm.nim= does not import it.
+- It resolves an =importc= symbol in the running executable first, then libc,
+  then the named =dynlib= -- so a host compiled with every library and its
+  symbols exported is already reachable from the VM.
+- nimscripter (beef331) and =compiler/nimeval= take the other route: host
+  procs registered as VM callbacks (what wkbenchless's interpreted config uses).
+
+** Why it is not enough
+1. *VM values are not native memory.* A =seq=, =string=, =ref= object,
+   =DataFrame= or =Tensor= is a tree of compiler nodes (=PNode=) in the VM,
+   not the layout compiled code expects. =evalffi= packs only numbers,
+   cstrings, raw pointers and flat objects. Handing a DataFrame to compiled
+   code and back would mean converting object graphs on every call and keeping
+   ORC reference counts consistent across two memory models -- the backend
+   re-implemented inside the VM.
+2. *Much of a library has no symbol to call.* Generic procs (=mean[T]=, tensor
+   ops) exist as machine code only once compiled for a concrete type;
+   =header= imports that are C macros or inline functions never land in a
+   =.so=; ={.emit.}=, ={.compile.}=, OpenMP and SIMD code cannot run in the VM
+   at all.
+3. *Loops still run at VM speed* -- the slowness the session should avoid.
+
+** Where it does work
+VM scripts driving a compiled host through a deliberately C-shaped API:
+procs taking and returning numbers, strings and opaque handles (the host keeps
+the DataFrame, the VM holds an =int= handle). Fine for one tool, but every
+library needs a hand-written wrapper, so it does not scale to "import
+anything". Removing the limit properly means a VM that works on Nim's native
+memory layout and compiles generics on demand -- a new backend, months of work.
+
+So the warm front end stays the route: real compiled code, with libraries,
+generics, =emit= and C headers intact, minus the repeated import analysis.
+
+* Plan
+
+1. Spike Stage 1 (backend reuse over a warm graph). Go / no-go in 1-2 days.
+2. Stage 1 in =nimsession.nim= behind a flag, with the timings above as the
+   test (target: CV blocks under 0.5 s warm).
+3. =:cache= / checkpoints for expensive blocks (Stage 3).
+4. Stage 2 (libtcc) only if Stage 1's remaining time is mostly C compile + link.
+
+The cheap fix already done: =orcidcv.nim= fetches with =curl= instead of
+=std/httpclient=, taking CV blocks from ~2.6 s to ~1.9 s with identical output.
