@@ -83,10 +83,10 @@ git show HEAD:path/file > /tmp/old && wkbenchless ctl diff /tmp/old path/file "w
   Useful names: `save`, `babel-execute`, `run-line`, `undo`, `redo`,
   `list-buffers`, `open-file`, `find`, `replace`, `next-landmark`, `prev-landmark`,
   `diff-buffer`, `close-diff`, `toggle-vim`, `terminal`, `claude`,
-  `show-panel`, `toggle-panel`, `recompile`, `refresh-objects`, `show-help`,
+  `show-panel`, `toggle-panel`, `rebuild`, `refresh-objects`, `show-help`,
   `complete`, `src-edit-block`, `src-edit-session`, `focus-next`,
   `switch-session`, `edit-config`, `reload-config`.
-- `wkbenchless ctl command recompile` — after editing wkbenchless's own source, rebuild &
+- `wkbenchless ctl rebuild` — after editing wkbenchless's own source, rebuild &
   hot-reload the running instance (sessions and terminals are preserved).
 
 ## Building this project

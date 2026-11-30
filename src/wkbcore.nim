@@ -4106,12 +4106,12 @@ proc recompileConfig*(app: var App) =
   ## success, re-exec ourselves, handing off the current file and cursor line.
   ## A compile error is shown in the session pane and nothing is replaced.
   when not defined(posix):
-    app.msg = "recompile: only implemented on POSIX so far"
+    app.msg = "rebuild: only implemented on POSIX so far"
     return
   else:
     let busy = runningJobsLabel(app)
     if busy.len > 0:              # jobs are not handed off: their results would be lost
-      app.msg = "recompile: jobs in progress (" & busy & ") -- wait, or interrupt them first"
+      app.msg = "rebuild: jobs in progress (" & busy & ") -- wait, or interrupt them first"
       return
     app.msg = "recompiling..."
     # Rebuild from a directory that actually has the source (see resolveBuildDir).
@@ -4125,12 +4125,12 @@ proc recompileConfig*(app: var App) =
       buildCmd = buildCmd.replace("src/wkbenchless.nim", "wkbenchless.nim")   # nimble layout
     let (outp, code) = runCmd(buildCmd, workingDir = dir)
     if code != 0:
-      stderr.write("-- recompile FAILED --\n$ " & buildCmd & "\n" & outp & "\n")
+      stderr.write("-- rebuild FAILED --\n$ " & buildCmd & "\n" & outp & "\n")
       # surface the first real error line in the status bar
       var firstErr = ""
       for ln in outp.splitLines():
         if "Error:" in ln or " error:" in ln: firstErr = strutils.strip(ln); break
-      app.msg = "recompile failed" & (if firstErr.len > 0: " -- " & firstErr else: " (see launch terminal)")
+      app.msg = "rebuild failed" & (if firstErr.len > 0: " -- " & firstErr else: " (see launch terminal)")
       return
     # persist the buffer so edits survive the exec
     var fileArg = app.filePath
@@ -4150,7 +4150,7 @@ proc recompileConfig*(app: var App) =
     # captured before the build, and the rebuild writes `-o:wkbenchless` into it.
     let bin = dir / "wkbenchless"
     if not fileExists(bin):
-      app.msg = "recompile: built binary not found at " & bin; return
+      app.msg = "rebuild: built binary not found at " & bin; return
     if handoff.len > 0: putEnv("WKB_HANDOFF", handoff)
     # Defer the execv to the host: it owns the terminal's screen grid, which it
     # snapshots (so a TUI looks identical after reload) just before re-exec.
@@ -4163,7 +4163,7 @@ proc execReload*(app: var App) =
   when defined(posix):
     let argv = allocCStringArray(@[app.reloadBin, app.reloadFile, "--goto", $app.reloadLine])
     discard execv(app.reloadBin.cstring, argv)
-    app.msg = "recompile: exec failed (" & app.reloadBin & ")"   # only if execv failed
+    app.msg = "rebuild: exec failed (" & app.reloadBin & ")"   # only if execv failed
     app.reloadPending = false
 
 const defaultConfigSrc = staticRead("wkbconfig.nim")   ## seeds the user config
@@ -4533,7 +4533,6 @@ proc registerBuiltins*() =
   defcommand("show-panel", "Show the bottom panel", showPanel)
   defcommand("toggle-panel", "Show/hide the bottom panel", togglePanel)
   defcommand("rebuild", "Rebuild the app & restart", recompileConfig)
-  defcommand("recompile", "Rebuild the app & restart (same as rebuild)", recompileConfig)
   defcommand("refresh-objects", "Objects: refresh from session", refreshObjects)
   defcommand("show-help", "Help: for word at cursor", showHelp)
   defcommand("complete", "LSP: complete at cursor", lspComplete)

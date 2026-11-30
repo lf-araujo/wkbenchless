@@ -122,7 +122,7 @@ active buffer (the client sends the new file's path).
   config error with its line number.
 - `wkbenchless ctl rebuild` — after editing wkbenchless's own source or the compiled
   `wkbconfig.nim`, rebuild & hot-reload the running instance (sessions and
-  terminals are preserved). `recompile` is the same command under its old name.
+  terminals are preserved).
 
 ## Building this project
 ```sh
