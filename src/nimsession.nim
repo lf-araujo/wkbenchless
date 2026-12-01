@@ -142,9 +142,16 @@ proc scriptFor(s: Session, entries: seq[HistEntry]): string =
 
 proc fullScript(s: Session): string = s.scriptFor(s.history)
 
+var gBlockCounter = 0
+  ## per process, not per session: a block's file, module and library are
+  ## never named the same twice in one process -- macOS keeps a library
+  ## dlopen'ed by path after dlclose, so a new session's block_1 would run the
+  ## old session's block_1
+
 proc nextTag(s: Session; suffix = ""): string =
   inc s.blockCounter
-  result = "block_" & $s.blockCounter
+  inc gBlockCounter
+  result = "block_" & $gBlockCounter
   if suffix != "": result &= "_" & suffix
 
 proc runLib(soPath: string): tuple[stdout: string, err: string] =
