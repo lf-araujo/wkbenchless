@@ -155,3 +155,63 @@ generics, =emit= and C headers intact, minus the repeated import analysis.
 
 The cheap fix already done: =orcidcv.nim= fetches with =curl= instead of
 =std/httpclient=, taking CV blocks from ~2.6 s to ~1.9 s with identical output.
+
+* Status (2026-12-01)
+
+** Stage 1: done -- =src/warmnim.nim=, =src/warmnimbuild.nim=
+
+- The spike went: the C backend *can* be re-run over a warm graph. What made
+  it work: every build is a NEW main module (=block_N.nim=, never the same
+  path twice -- a seen path is copied to =block_N_wK.nim=), a fresh
+  =BModuleList= per build, and each imported module's C regenerated from its
+  analysed top-level statements, kept by a two-anchor patch to
+  =pipelines.nim= (=keptTopLevel= / =keptFinal= / =keptIdgen=). Not =nim ic=
+  (broken here: musl-linked nifler, no output on devel).
+- Built on demand (=wkbenchless warmnim-build=, ~1 min once per Nim version)
+  from a copy of the session Nim's own =compiler/=; a Nim the patch does not
+  fit is marked =failed= and sessions keep plain =nim c=.
+- Three fixes it needed after the first version:
+  - *Stable names*: each imported module's =IdGenerator= is snapshotted when
+    first kept and every replay starts from a copy. Before, the live
+    generator kept counting, RTTI/hook procs were renamed every build
+    (=rttiDestroy_u0= -> =_u8=) and 6-10 unchanged C files recompiled.
+  - *Earlier programs' modules*: generic instances (e.g. =Table= hooks) made
+    while analysing block N belong to block N's module and are reused from
+    the caches by later blocks. Each earlier main gets an empty codegen
+    module (its =sfMainModule= flag cleared) to receive them. This was also
+    the "block d" link failure (=undefined eqdestroy__u2__block953=) -- it was
+    warm-path only, not a plain =nim c= bug.
+  - =errorMax= unlimited: a compile error in a block is reported and the
+    process lives on (it used to quit and restart).
+- *Timings* (imports json/sequtils/strutils/tables, debug):
+
+  | block              | plain =nim c= | warm  |
+  |--------------------+---------------+-------|
+  | first (cold)       | 2.30 s        | 2.24 s |
+  | needs new instances | 2.2 s        | 1.15 s |
+  | nothing new        | 2.2 s         | 0.20 s |
+
+  A block that needs nothing new from its imports compiles only its own C. One
+  that instantiates new generics recompiles the modules owning them (that is
+  correct C churn, not names shifting).
+- Tests: =src/test_warmnim.nim= (state, error then recovery, new import,
+  redefinition, one process, last block recompiles only itself).
+
+** Stage 2 (libtcc): deferred.
+
+** Stage 3: =:cache yes= for nimteractive blocks -- done
+
+- A block sent with a first line =#%cache <key>= (wkb-babel sends its content
+  hash) runs once and saves the values it declares as JSON
+  (=std/jsonutils=) in =nim-sessions/<key>/blocks/<hash>.json=. In history it
+  is replaced by a *loader*: its code in a proc called only when the file is
+  missing, the values declared again (=let=/=var= as written) from the loaded
+  tuple -- no rewriting of globals elsewhere.
+- =#%cache <key> run= (the editor running it for its output, or forced)
+  always runs and saves again.
+- In the editor: =:cache yes= + unchanged + results present -> a cache hit; if
+  the session lacks the values (restart) they are loaded, results untouched.
+- Only blocks whose top-level declarations are single-line =let=/=var=
+  qualify; a block declaring procs/types/consts runs uncached and says why.
+- =:checkpoint= not done: =:cache= on the expensive block covers the case.
+- Tests: =src/test_nimcache.nim=; wkb-babel =tests/test_nimteractive.nim=.

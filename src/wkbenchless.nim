@@ -25,6 +25,7 @@ import wkbpty
 import wkbctrl
 import wkbctlclient       # `wkbenchless ctl <verb>`: the control client
 import nimhost            # `wkbenchless nim-host`: the warm nimteractive session
+import warmnimbuild       # `wkbenchless warmnim-build`: its warm compiler, built on demand
 import std/[os, tables, strutils, math, sets]
 from std/times import epochTime   # blink pacing for the redraw gate
 
@@ -823,6 +824,8 @@ proc main() =
       quit(editDiff(params[1 .. ^1]))
     if params.len > 0 and params[0] == "nim-host":    # warm `nimteractive` session
       quit(nimHost())
+    if params.len > 0 and params[0] == "warmnim-build":   # build the warm Nim compiler (background)
+      quit(buildWarmnim())
     if params.len > 0 and params[0] == "install-desktop":   # icon + launcher (Linux)
       quit(installDesktop())
     if asCtl:

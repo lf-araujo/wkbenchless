@@ -204,7 +204,7 @@ proc startSession*(spec: ReplSpec): Session =
   # plain shell, ...) leaves this PTY sitting at some other prompt forever --
   # discarding the result used to hand back that broken session as if it were
   # ready, so every later run against it hung or failed with a useless error.
-  if "WKBDRVxREADY" notin result.pty.readUntil("WKBDRVxREADY", timeoutMs = probeWaitMs(spec), mirror = false):
+  if readyToken notin result.pty.readUntil(readyToken, timeoutMs = probeWaitMs(spec), mirror = false):
     result.pty.closePty(); return nil
 
 proc hsRead(s: Session) =
@@ -245,7 +245,7 @@ proc advanceStart(s: Session) =
       s.phase = spFailed; s.startFailed = "could not start tmux on the host"
   of spReattach:
     hsRead(s)
-    if "WKBDRVxREADY" in s.hsAcc:
+    if readyToken in s.hsAcc:
       s.pty.feed(s.spec.prime)         # (re)define the run driver -- idempotent
       s.pty.feed(s.spec.ready)
       s.hsAcc = ""; s.hsWaitStart = epochTime()
@@ -288,7 +288,7 @@ proc advanceStart(s: Session) =
     # that exec'd it) answers; only then send the prime. Extra probes that
     # queue up are harmless: input order still puts the prime before any run.
     hsRead(s)
-    if "WKBDRVxREADY" in s.hsAcc:
+    if readyToken in s.hsAcc:
       s.pty.feed(s.spec.prime)
       s.pty.feed(s.spec.ready)
       s.hsAcc = ""; s.hsWaitStart = epochTime()
@@ -301,7 +301,7 @@ proc advanceStart(s: Session) =
       s.hsLastProbe = epochTime()
   of spPriming:
     hsRead(s)
-    if "WKBDRVxREADY" in s.hsAcc:
+    if readyToken in s.hsAcc:
       s.phase = spReady
       s.pty.tapping = false; s.pty.tap = ""   # jobs own the tap from here
       return

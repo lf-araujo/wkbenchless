@@ -15,6 +15,7 @@
 ## FFI (so it could never import datamancer/arraymancer/fastsem-style packages).
 
 import std/[dynlib, os, osproc, sha1, algorithm, strutils, sequtils]
+import warmnimbuild        # the warm compiler: a session's imports analysed once
 
 # FD-level stdout redirection: the C runtime's calls, spelled per platform.
 when defined(windows):
@@ -51,17 +52,26 @@ proc sessionCacheDir(key: string): string = cacheDir() / key
 proc tmpDir(key: string): string = sessionCacheDir(key) / "tmp"
 proc nimcacheDir(key: string): string = sessionCacheDir(key) / "nimcache"
 
+const libFlags = ["--app:lib", "-d:release", "-d:ssl", "--hints:off", "--warnings:off"]
+
+var gWarm: WarmCompiler   ## the warm compiler (warmnim) of this session, once built
+
 proc compileToLib(key, source, tag: string): tuple[soPath: string, err: string] =
   ## Compile `source` into a shared library, reusing a persistent nimcache dir
   ## keyed by `key` so heavy imports only pay generic instantiation / C
-  ## compilation once. `tag` is unique per call (caller's job).
+  ## compilation once. `tag` is unique per call (caller's job). The warm
+  ## compiler (warmnim: imports analysed once per session) does it when it is
+  ## built for this Nim; until then, and where it is not, `nim c`.
   let dir = tmpDir(key)
   createDir(dir)
   createDir(nimcacheDir(key))
   let srcPath = dir / (tag & ".nim")
   let soPath = dir / (tag & libExt)
   writeFile(srcPath, source)
-  let cmd = "nim c --app:lib -d:release -d:ssl --hints:off --warnings:off " &
+  let (handled, warmErr) = gWarm.compile(key, nimcacheDir(key), srcPath, soPath, libFlags)
+  if handled:
+    return (if warmErr.len > 0: ("", warmErr) else: (soPath, ""))
+  let cmd = "nim c " & libFlags.join(" ") & " " &
             "--nimcache:" & quoteShell(nimcacheDir(key)) & " " &
             "-o:" & quoteShell(soPath) & " " & quoteShell(srcPath)
   let (output, code) = execCmdEx(cmd)
@@ -74,6 +84,7 @@ type
   HistEntry = object
     code: string
     names: seq[string]   ## top-level let/var/const/proc names this entry declares
+    cached: string       ## :cache key: replayed from its saved values ("" = run)
 
   Session* = ref object
     key*: string
@@ -219,12 +230,102 @@ proc setProcs*(s: Session; code: string): tuple[stdout: string, err: string] =
   s.history = @[]
   result = s.evalRaw(s.imports & "\n" & s.procs, s.nextTag())
 
+# ---- :cache -- a block's values kept, not recomputed on every replay ----------
+# Replay re-runs every earlier block on each eval; for an expensive one (data
+# read, a model fitted) that is the whole cost. A block sent with a first line
+# `#%cache <key>` (wkb-babel does it for `:cache yes`, the key its content
+# hash; `#%cache <key> run` when it wants the output: run and saved again)
+# runs once and saves the values it declares; in every later replay its
+# code sits in a proc that is only called when the saved file is missing, and
+# the values come from the file. Its globals are not rewritten: they are
+# declared again from the loaded tuple, as `let` or `var` as written (saved as
+# JSON with std/jsonutils: objects, seqs, tables, refs). Only blocks whose
+# top-level declarations are single-line let/var qualify.
+
+const cacheDirective* = "#%cache "
+
+proc evalBlock*(s: Session; code: string): tuple[stdout: string, err: string]
+
+proc cacheFile(s: Session; key: string): string =
+  sessionCacheDir(s.key) / "blocks" / (key & ".json")
+
+proc cacheable(code: string): tuple[ok: bool; why: string; names: seq[(string, bool)]] =
+  ## The values a block declares (name, is var), or why it cannot be cached.
+  for raw in code.splitLines:
+    if raw.len == 0 or raw[0] in Whitespace or raw.startsWith("#"): continue
+    let word = raw.splitWhitespace()[0]
+    case word
+    of "let", "var":
+      if raw.strip == word:
+        return (false, "a multi-line " & word & " section", @[])
+      for nm in declaredNames(raw): result.names.add (nm, word == "var")
+    of "proc", "func", "template", "macro", "iterator", "method", "converter", "type", "const":
+      return (false, "it declares a " & word & " (only let/var values are kept)", @[])
+    else: discard
+  if result.names.len == 0: return (false, "it declares no let/var values to keep", @[])
+  result.ok = true
+
+proc splitImports(code: string): tuple[imports, body: string] =
+  var imps, body: seq[string]
+  for line in code.splitLines:
+    let t = line.strip()
+    if t.startsWith("import ") or t.startsWith("from "): imps.add line else: body.add line
+  (imps.join("\n"), body.join("\n"))
+
+proc tupleOf(names: seq[(string, bool)]): string =
+  var parts: seq[string]
+  for (n, _) in names: parts.add n & ": " & n
+  "(" & parts.join(", ") & (if parts.len == 1: ",)" else: ")")
+
+proc loaderCode(s: Session; key, code: string; names: seq[(string, bool)]): string =
+  ## The block as replayed: its code in a proc called only without a saved
+  ## file, its values declared again from the loaded (or computed) tuple.
+  let (imps, body) = splitImports(code)
+  let f = s.cacheFile(key)
+  result = (if imps.len > 0: imps & "\n" else: "") & "import std/[os, json, jsonutils]\n" &
+    "proc wkbCached_" & key & "(): auto =\n" & indent(body, 2) & "\n  " & tupleOf(names) & "\n" &
+    "let wkbCacheV_" & key & " = (if fileExists(" & f.escape & "): parseFile(" & f.escape &
+    ").jsonTo(typeof(wkbCached_" & key & "())) else: wkbCached_" & key & "())\n"
+  for (n, isVar) in names:
+    result.add (if isVar: "var " else: "let ") & n & " = wkbCacheV_" & key & "." & n & "\n"
+
+proc saverCode(s: Session; key, code: string; names: seq[(string, bool)]): string =
+  ## The block's first run: as written, then its values saved.
+  let f = s.cacheFile(key)
+  code & "\nimport std/[os, json, jsonutils]\ncreateDir(" & f.parentDir.escape & ")\n" &
+    "writeFile(" & f.escape & ", $" & tupleOf(names) & ".toJson)"
+
+proc evalCached(s: Session; key, code: string; rerun: bool): tuple[stdout: string, err: string] =
+  ## A `:cache` block: loaded when saved before (a new session, or replayed),
+  ## else run and saved; `rerun` (`#%cache <key> run`: the editor wants its
+  ## output) always runs and saves it again. History keeps the loader.
+  let (ok, why, names) = cacheable(code)
+  if not ok:
+    var r = s.evalBlock(code)
+    if r.err == "": r.stdout = "(not cached: " & why & ")\n" & r.stdout
+    return r
+  let declared = names.mapIt(it[0])
+  let hist = s.history.withoutShadowed(declared)
+  let loader = s.loaderCode(key, code, names)
+  let first = if fileExists(s.cacheFile(key)) and not rerun: loader
+              else: s.saverCode(key, code, names)
+  let (output, err) = s.runGuarded(s.scriptFor(hist), first, s.nextTag("cache"))
+  if err != "": return ("", err)
+  s.history = hist & HistEntry(code: loader, names: declared, cached: key)
+  (output, "")
+
 proc evalBlock*(s: Session; code: string): tuple[stdout: string, err: string] =
   ## Append to history, replay the full script, return this block's own output.
   ## Hot-reload: a new entry redeclaring an earlier name drops the earlier
   ## entry first. If the expression "has to be used", retry wrapped in `echo`
   ## (prints the value like a REPL), then `discard` for types with no `$`.
   let trimmed = code.strip()
+  if trimmed.startsWith(cacheDirective):              # `:cache yes`: see evalCached
+    let nl = trimmed.find('\n')
+    let words = trimmed[cacheDirective.len ..< (if nl < 0: trimmed.len else: nl)].splitWhitespace()
+    if words.len > 0 and words[0].allCharsInSet(Letters + Digits):
+      return s.evalCached(words[0], (if nl < 0: "" else: trimmed[nl + 1 .. ^1]),
+                          rerun = words.len > 1 and words[1] == "run")
   block:
     let names = declaredNames(trimmed)
     let candidateHist = s.history.withoutShadowed(names)

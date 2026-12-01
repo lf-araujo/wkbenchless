@@ -10,11 +10,12 @@
 
 import std/[strutils, os]
 import nimsession
+from wkbbabel/drivers import markerBegin, markerEnd, readyToken   # the session protocol
 
-const                       # split literals so they never appear contiguously
-  BOR = "__WKBDRV" & "_BOR__"
-  EOR = "__WKBDRV" & "_END__"
-  RDY = "WKBDRV" & "xREADY"
+const
+  BOR = markerBegin
+  EOR = markerEnd
+  RDY = readyToken
 
 proc nimHost*(): int =
   initGlobalSession()
