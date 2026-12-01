@@ -907,7 +907,8 @@ proc main() =
   registerAgentTools(app)   # core agent verbs (before packages, so one can override)
   registerPackageCommands(app)   # package-install / -remove / -upgrade / -list ...
   loadExtensions(app)       # packages + loose extensions, each with proc extend*(app)
-  when defined(wkbVmConfig): vmConfigStartup(app)   # config.nims, in the VM
+  # config.nims (the VM) runs right after the first frame, not here: compiling
+  # it takes a second or more, and the window should not wait for it.
   setupExecPath()           # seed PATH from the login shell (+ config paths)
   app.applyOrgStartup()     # #+STARTUP: latexpreview/inlineimages -- AFTER PATH
                             # is seeded, so latex/dvipng are found
@@ -916,16 +917,20 @@ proc main() =
   if gThemes.len == 0: registerTheme("default", defaultBase16())
   if app.theme.name.len == 0: applyTheme(app, 0)
   loadState()                               # persisted UI state (XDG config dir)
-  if gState.hasKey("theme"):                # start in the last theme the user picked
-    applyThemeByName(app, gState["theme"])
-  if gState.hasKey("bufferTabs"):           # restore whether buffer tabs were on
-    gBufferTabs = gState["bufferTabs"] == "true"
-  if gState.hasKey("toolbar"):             # restore whether the top bar shows
-    gToolbar = gState["toolbar"] == "true"
-  if gState.hasKey("fontSize"):            # restore the last font size
-    try: app.fontSize = max(8, min(48, parseInt(gState["fontSize"])))
-    except ValueError: discard
-  app.runHooks("startup")
+  proc restoreChoices(app: var App) =
+    ## What the user last picked wins over the configs' defaults.
+    if gState.hasKey("theme"):              # start in the last theme the user picked
+      applyThemeByName(app, gState["theme"])
+    if gState.hasKey("bufferTabs"):         # restore whether buffer tabs were on
+      gBufferTabs = gState["bufferTabs"] == "true"
+    if gState.hasKey("toolbar"):           # restore whether the top bar shows
+      gToolbar = gState["toolbar"] == "true"
+    if gState.hasKey("fontSize"):          # restore the last font size
+      try: app.fontSize = max(8, min(48, parseInt(gState["fontSize"])))
+      except ValueError: discard
+  restoreChoices(app)
+  when not defined(wkbVmConfig): app.runHooks("startup")
+  var vmConfigPending = defined(wkbVmConfig)   # config.nims: after the first frame
 
   # Resizable panels (the host owns the layout): pixel sizes for the draggable
   # panes, seeded from persisted UI state so they survive a restart and a hot
@@ -1770,6 +1775,16 @@ proc main() =
           discard drawText(app.font, it.r.x + 8, it.r.y + 3, it.label, rfg, rbg)
 
     refresh()
+
+    when defined(wkbVmConfig):
+      if vmConfigPending:                  # the window is up: now config.nims
+        vmConfigPending = false
+        let pathsBefore = gExtraPaths.len
+        vmConfigStartup(app)
+        if gExtraPaths.len != pathsBefore: setupExecPath()   # its addExecPath dirs
+        restoreChoices(app)
+        app.runHooks("startup")            # once, with the config's hooks in
+        needRedraw = true
 
   stopControl()                          # a real quit: drop instances/<pid>
   for t in app.terminals.mitems: closePty(t.pty)
