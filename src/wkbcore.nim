@@ -13,13 +13,15 @@ import wkbsession
 import wkblsp                    # pure std/json LSP client -- portable, no GTK
 import wkbref                    # reference context: prose/notes/paper by citekey
 import wkbblocks                 # src blocks as a dependency graph (hashes, :depends)
+import wkbbabel/settings         # how a block runs (session, host, :file device): shared
+from wkbbabel/results import resultLines, cleanOutput   # #+RESULTS written as Cartouche reads it
 import wkbproc                   # runCmd: a missing tool is exit 127, never a crash
 import std/[tables, strutils, os, osproc, algorithm, times, sets, sequtils,
            json]
 import checksums/sha1         # std/sha1 is deprecated (moves out of stdlib)
 when defined(posix): import std/posix
 
-export uirelays, synedit, wkbsession, wkblsp, wkbref, wkbblocks, wkbproc   # config sees Event/SynEdit/ReplSpec/LspClient/gCorpusRoots/...
+export uirelays, synedit, wkbsession, wkblsp, wkbref, wkbblocks, wkbproc, settings   # config sees Event/SynEdit/ReplSpec/LspClient/gCorpusRoots/...
   # uirelays + `synedit` above come from the vendored tree in src/vendor/uirelays
 
 type
@@ -657,49 +659,12 @@ proc getSession*(app: var App; lang, name: string; dir = ""): Session =
     app.ranIn.del(key)            # a fresh REPL has none of the earlier blocks' state
   s
 
-const headerArgKeys = ["session", "dir", "results", "exports", "tangle", "eval",
-  "var", "cache", "noweb", "comments", "padline", "hlines", "colnames",
-  "rownames", "wrap", "file", "output-dir", "mkdirp", "ssh"]
-
-proc parseSshDir*(v: string): tuple[host, path, meth: string] =
-  ## TRAMP-style `/method:user@host:/path` -> (user@host, /path, method); a plain
-  ## path -> ("", path, ""). Surrounding quotes are dropped (org allows `:dir "..."`).
-  ## Multi-hop `/ssh:hop|method:user@host:/path` uses the last hop's host --
-  ## `meth` is that hop's method ("" for ssh-like ones), which a
-  ## defineRemoteMethod login step (e.g. `workq` -> qsub -I) can implement.
-  let v = if v.len >= 2 and v[0] == '"' and v[^1] == '"': v[1 .. ^2] else: v
-  let c0 = v.find(':')
-  if not v.startsWith("/") or c0 < 0 or '/' in v[1 ..< c0]: return ("", v, "")
-  let hop = v[1 .. ^1].split('|')[^1]        # "method:user@host:/path"
-  let m = hop.find(':')
-  if m < 0: return ("", v, "")
-  let meth = hop[0 ..< m]
-  let d = hop[m + 1 .. ^1]
-  let c = d.find(':')
-  let (host, path) = if c >= 0: (d[0 ..< c], d[c + 1 .. ^1]) else: (d, "")
-  (host, path, if meth in ["ssh", "sshx", "scp", "scpx", "rsync"]: "" else: meth)
-
 proc headerArgTokens*(app: App; lang: string): seq[string] =
-  ## Default header args for `lang` from `#+PROPERTY: header-args[:LANG| LANG] ...`
-  ## lines (both "header-args:R" and the "header-args R" spacing are accepted;
-  ## all-language props first, language-specific appended so they win).
-  var allLang, langSpec: seq[string]
-  for i in 0 ..< app.ed.getLineCount():
-    let ln = strutils.strip(app.ed.getLineText(i))
-    if not ln.toLowerAscii.startsWith("#+property:"): continue
-    var rest = strutils.strip(ln[ln.find(':') + 1 .. ^1])
-    if not rest.toLowerAscii.startsWith("header-args"): continue
-    rest = strutils.strip(rest["header-args".len .. ^1])
-    let toks = strutils.splitWhitespace(rest)
-    if toks.len == 0: continue
-    var propLang = ""
-    var start = 0
-    let key0 = toks[0].strip(chars = {':'}).toLowerAscii
-    if not (toks[0].startsWith(":") and key0 in headerArgKeys):
-      propLang = key0; start = 1                 # a language token (":R" or "R")
-    if propLang.len == 0: allLang.add toks[start .. ^1]
-    elif propLang == lang.toLowerAscii: langSpec.add toks[start .. ^1]
-  allLang & langSpec
+  ## Default header args for `lang` from the buffer's `#+PROPERTY: header-args`
+  ## lines (wkb-babel's propertyHeaderArgs).
+  var lines: seq[string]
+  for i in 0 ..< app.ed.getLineCount(): lines.add app.ed.getLineText(i)
+  propertyHeaderArgs(lines, lang)
 
 proc currentSession*(app: var App): Session =
   ## The session the bottom pane tracks as a live terminal, or nil.
@@ -1208,18 +1173,6 @@ proc ghostDismiss*(app: var App) =
   app.ed.ghostText = ""
 
 # -- built-in commands -----------------------------------------------------
-proc dedentBody(lines: seq[string]): string =
-  var minIndent = high(int)
-  for ln in lines:
-    if strutils.strip(ln).len == 0: continue
-    var n = 0
-    while n < ln.len and ln[n] in {' ', '\t'}: inc n
-    minIndent = min(minIndent, n)
-  if minIndent == high(int): minIndent = 0
-  var outl: seq[string]
-  for ln in lines:
-    outl.add (if ln.len >= minIndent: ln[minIndent .. ^1] else: ln)
-  outl.join("\n")
 
 proc codeComplete(code: string): bool =
   ## True when `code` is a complete statement to send: balanced (), [], {}
@@ -3201,25 +3154,6 @@ proc pollSshWatch*(app: var App) =
 
 const runningPrefix* = ": [running: job "   ## placeholder line while a block runs
 
-proc resultLines(outp, fileOut: string; rawResults: bool; drawer = false): seq[string] =
-  ## The body of a `#+RESULTS:` element for this output.
-  if fileOut.len == 0 and drawer:
-    # org's `:results drawer`: verbatim (tables render) inside a drawer, which
-    # also keeps blank lines from ending the element.
-    var lines = outp.split('\n')
-    while lines.len > 0 and strutils.strip(lines[0]).len == 0: lines.delete(0)
-    while lines.len > 0 and strutils.strip(lines[^1]).len == 0: lines.setLen(lines.len - 1)
-    result = @[":RESULTS:"] & lines & @[":END:"]
-    return
-  if fileOut.len > 0:
-    result.add "[[file:" & fileOut & "]]"
-  elif strutils.strip(outp).len == 0:
-    if not rawResults: result.add ": "
-  elif rawResults:
-    for ln in outp.split('\n'): result.add ln          # verbatim: org tables render as tables
-  else:
-    for ln in outp.split('\n'): result.add ": " & ln
-
 proc replacePlaceholder(ed: var SynEdit; placeholder: string;
                         repl: seq[string]): bool =
   ## Swap the unique placeholder line for `repl`, keeping the cursor on the same
@@ -3317,25 +3251,13 @@ proc noteRan(app: var App; aj: AppJob) =
   if aj.hash.len == 0 or aj.job.state != jsDone or hasErrorOutput(aj.job.output): return
   app.ranIn.mgetOrPut(aj.sessKey, initHashSet[string]()).incl aj.hash
 
-proc overstrikeCR(s: string): string =
-  ## What a terminal would leave on screen: progress meters (OpenMx's optimizer
-  ## lines, say) redraw one line with bare "\r"; keep only what follows the
-  ## last one on each line instead of every overwritten frame. A "\r\n" line
-  ## end is not a redraw.
-  var lines: seq[string]
-  for raw in s.split('\n'):
-    var ln = raw
-    if ln.len > 0 and ln[^1] == '\r': ln.setLen(ln.len - 1)
-    let cr = ln.rfind('\r')
-    lines.add(if cr >= 0: ln[cr + 1 .. ^1] else: ln)
-  lines.join("\n")
 
 proc finishBabelJob*(app: var App; aj: var AppJob) =
   ## Write a finished block's results into its buffer -- the active one or a
   ## background buffer (the user may have switched files while it ran).
   # A REPL on a real terminal (a remote tmux pane, say) colours its output --
   # tibbles via pillar/cli -- and those escapes must not land in #+RESULTS.
-  let outp = stripAnsi(overstrikeCR(aj.job.output))
+  let outp = cleanOutput(aj.job.output)
   let repl = resultLines(outp, aj.fileOut, aj.rawResults, aj.drawerResults)
   var placed = false
   if app.filePath == aj.filePath:
@@ -3582,63 +3504,18 @@ proc babelExecuteImpl(app: var App; force: bool) =
   if isRmd:
     # Rmd chunk header is ```{r ...}; the language is the token after the brace.
     lang = "r"
-  var sessName, host, dir, meth, fileOut = ""
-  var gRes = 0
-  var gW, gH, gType, gUnits = ""   # width/height kept as written: 9, 4.5, ...
-  var rawResults, drawerResults = false
-  # Parse :session / :ssh / :dir / :file / :width / :height / :res / :type from
-  # a token list; only fill unset fields (so the BLOCK header wins over document
-  # #+PROPERTY defaults, applied after).
-  proc apply(toks: seq[string]) =
-    var k = 0
-    while k < toks.len:
-      if toks[k] == ":session" and k + 1 < toks.len and sessName.len == 0:
-        sessName = toks[k + 1]
-      elif toks[k] == ":ssh" and k + 1 < toks.len and host.len == 0:
-        host = toks[k + 1]
-      elif toks[k] == ":dir" and k + 1 < toks.len and dir.len == 0 and host.len == 0:
-        let (h, p, m) = parseSshDir(toks[k + 1])
-        if h.len > 0:
-          host = h
-          meth = m
-        dir = p
-      elif toks[k] == ":file" and k + 1 < toks.len and fileOut.len == 0:
-        fileOut = toks[k + 1]
-      elif toks[k] == ":width" and k + 1 < toks.len and gW.len == 0:
-        if (try: (discard parseFloat(toks[k + 1]); true) except: false): gW = toks[k + 1]
-      elif toks[k] == ":height" and k + 1 < toks.len and gH.len == 0:
-        if (try: (discard parseFloat(toks[k + 1]); true) except: false): gH = toks[k + 1]
-      elif toks[k] == ":units" and k + 1 < toks.len and gUnits.len == 0:
-        gUnits = toks[k + 1]
-      elif toks[k] == ":res" and k + 1 < toks.len and gRes == 0:
-        gRes = (try: parseInt(toks[k + 1]) except: 0)
-      elif toks[k] == ":type" and k + 1 < toks.len and gType.len == 0:
-        gType = toks[k + 1]
-      elif toks[k] == ":results":
-        # `:results output raw` (or `org`) means org splices the output verbatim
-        # instead of `: `-prefixing it, so emitted org tables render as tables.
-        var j = k + 1
-        while j < toks.len and not toks[j].startsWith(":"):
-          if toks[j] == "raw" or toks[j] == "org": rawResults = true
-          if toks[j] == "drawer": rawResults = true; drawerResults = true
-          inc j
-      inc k
-  # Per-block `#+header:` lines directly above `#+begin_src` carry args too --
-  # org conventionally puts :width/:height/:res/:type there, not on the
-  # begin_src line, so gather them (nearest line first) and apply them.
-  var headerLineArgs: seq[string]
-  if not isRmd:
-    var h = b - 1
-    while h >= 0:
-      let hl = strutils.strip(app.ed.getLineText(h))
-      if hl.toLowerAscii.startsWith("#+header:"):
-        for t in strutils.splitWhitespace(hl)[1 .. ^1]: headerLineArgs.add t
-        dec h
-      else: break
-  apply(strutils.splitWhitespace(header)[2 .. ^1])   # the block header first
-  apply(headerLineArgs)                              # then #+header: lines
-  apply(headerArgTokens(app, lang))                  # then document defaults
-  if sessName.len == 0: sessName = "default"
+  # :session / :ssh / :dir / :file and its device, :results raw/drawer -- the
+  # block header first, then #+header: lines, then document defaults (wkb-babel)
+  var docLines: seq[string]
+  for i in 0 ..< total: docLines.add app.ed.getLineText(i)
+  let st = blockSettings(docLines, b, isRmd)
+  var sessName = st.session
+  let host = st.host
+  let dir = st.dir
+  let meth = st.meth
+  let fileOut = st.fileOut
+  let rawResults = st.rawResults
+  let drawerResults = st.drawerResults
   if host.len > 0 and '@' notin sessName:
     sessName = sessName & "@" & host
     if meth.len > 0:
@@ -3663,28 +3540,7 @@ proc babelExecuteImpl(app: var App; force: bool) =
   # A `:file <path>` header (with graphics results) means the block draws a
   # figure: wrap the body in a graphics device so R saves it, then insert a
   # [[file:...]] link below the block instead of the raw output.
-  var body = dedentBody(bodyLines)
-  if fileOut.len > 0:
-    let ext = splitFile(fileOut).ext.toLowerAscii
-    let dev = case ext
-      of ".png": "png"
-      of ".pdf": "pdf"
-      of ".svg": "svg"
-      of ".jpeg", ".jpg": "jpeg"
-      of ".bmp": "bmp"
-      of ".tiff", ".tif": "tiff"
-      else: "png"
-    var devArgs = "\"" & fileOut & "\""
-    if gW.len > 0: devArgs.add ", width=" & gW
-    if gH.len > 0: devArgs.add ", height=" & gH
-    # Bitmap devices take `units` (default px: ":width 9 :units in" without it
-    # made a 9-PIXEL-wide image); pdf/svg are always inches and reject it.
-    if gUnits.len > 0 and dev notin ["pdf", "svg"]: devArgs.add ", units=\"" & gUnits & "\""
-    if gRes > 0: devArgs.add ", res=" & $gRes
-    if gType.len > 0: devArgs.add ", type=\"" & gType & "\""
-    body = (if lang.toLowerAscii == "r": "dir.create(dirname(\"" & fileOut &
-              "\"), recursive=TRUE, showWarnings=FALSE)\n" else: "") &
-           dev & "(" & devArgs & ")\n" & body & "\ntry(dev.off(), silent=TRUE)\n"
+  var body = st.runCode(dedentBody(bodyLines))
 
   # A block whose previous run is still going keeps its placeholder: queuing it
   # again would overwrite that line and leave the first run nowhere to land.
@@ -4444,6 +4300,7 @@ proc registerBuiltins*() =
   gRepls["r"] = rSpec
   gRepls["python"] = pySpec
   gRepls["bash"] = bashSpec
+  gRepls["julia"] = juliaSpec
   gRebuildCmd = detectRebuildCmd()   # config may override before first rebuild
 
   gLspServers["nim"] = "nimlangserver"

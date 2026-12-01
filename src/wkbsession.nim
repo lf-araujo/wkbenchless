@@ -6,6 +6,8 @@
 ## the grid just leaves out the driver's own lines (`useSessionView`).
 
 import std/[os, tempfiles, strutils, times]
+import wkbbabel/drivers       # the run drivers and markers: shared with Cartouche
+export drivers
 import wkbpty
 export wkbpty   # Pty / alive / newVTerm ... visible wherever a Session is used
 
@@ -75,9 +77,6 @@ type
     hsAcc: string                      ## handshake bytes not yet matched
     hsWaitStart, hsLastProbe: float    ## epochTime; this step's budget/probe
 
-const
-  markerBegin = "__WKBDRV_BOR__"
-  markerEnd = "__WKBDRV_END__"
 
 const stageChunk = 400
   ## Bytes per staging line: at most ~4 chars each, so every typed line stays
@@ -103,18 +102,11 @@ let rSpec* = ReplSpec(
   # Output goes straight to the terminal between the markers (no sink), so the
   # session pane shows it as it is produced -- model-fit progress included --
   # and the job captures the same text from the PTY.
-  prime: ".wkbdrv_run <- function(path, nonce) { cat(paste0(\"__WKBDRV\",\"_BOR__\"), nonce, \"\\n\"); " &
-         "options(warn=1); " &
-         "._ex <- tryCatch(parse(path), error=function(e) { cat(\"Error:\",conditionMessage(e),\"\\n\"); expression() }); " &
-         "for (._e in ._ex) tryCatch({ ._v <- withVisible(eval(._e, envir=globalenv())); if (._v$visible) print(._v$value) }, " &
-         "error=function(e) cat(\"Error:\",conditionMessage(e),\"\\n\")); " &
-         "cat(paste0(\"\\n__WKBDRV\",\"_END__\"), nonce, \"\\n\"); flush(stdout()) }\n",
-  ready: "cat(paste0(\"WKBDRVx\",\"READY\"),\"\\n\")\n",
-  run: ".wkbdrv_run(\"{file}\",\"{nonce}\")\n",
-  quit: "q('no')\n",
-  # A session primed by an older driver may still have output sinks active
-  # when a run is interrupted; drop them (a no-op otherwise).
-  reset: "try(sink(type=\"message\"), silent=TRUE); while (sink.number() > 0) sink()\n",
+  prime: rDriver.prime,
+  ready: rDriver.ready,
+  run: rDriver.run,
+  quit: rDriver.quit,
+  reset: rDriver.reset,
   writeBytesCode: proc(bytes: openArray[byte]; path, marker: string): string =
     result = "dir.create(dirname(\"" & path & "\"), recursive=TRUE, showWarnings=FALSE); " &
              ".wkbf <- file(\"" & path & "\", \"wb\")\n"
@@ -130,19 +122,11 @@ let pySpec* = ReplSpec(
   argv: @["python3", "-q", "-u"],
   env: @[("PYTHON_BASIC_REPL", "1")],   # kill PyREPL's ANSI so the PTY stays clean
   # Unbuffered (-u) and printed as it happens: the session pane streams output.
-  prime: "import sys as _sys, traceback as _tb\n" &
-         "def _wkbdrv_run(path, nonce):\n" &
-         "    print('__WKBDRV' '_BOR__', nonce)\n" &
-         "    try:\n" &
-         "        exec(compile(open(path).read(),path,'exec'), globals())\n" &
-         "    except Exception:\n" &
-         "        _tb.print_exc(file=_sys.stdout)\n" &
-         "    print('\\n__WKBDRV' '_END__', nonce)\n" &
-         "    _sys.stdout.flush()\n" &
-         "\n",
-  ready: "print('WKBDRV' 'xREADY')\n",
-  run: "_wkbdrv_run('{file}','{nonce}')\n",
-  quit: "exit()\n",
+  prime: pyDriver.prime,
+  ready: pyDriver.ready,
+  run: pyDriver.run,
+  quit: pyDriver.quit,
+  reset: pyDriver.reset,
   writeBytesCode: proc(bytes: openArray[byte]; path, marker: string): string =
     result = "import os as _os_s\n" &
              "_os_s.makedirs(_os_s.path.dirname('" & path & "') or '.', exist_ok=True)\n" &
@@ -159,10 +143,11 @@ let bashSpec* = ReplSpec(
   env: @[("PS1", ""), ("PS2", "")],
   # adjacent quoted strings are concatenated by bash, so the marker literal
   # never appears contiguously in this function's definition.
-  prime: "wkbdrv_run() { echo \"__WKBDRV\"\"_BOR__\" \"$2\"; source \"$1\" 2>&1; echo \"__WKBDRV\"\"_END__\" \"$2\"; }\n",
-  ready: "echo \"WKBDRV\"\"xREADY\"\n",
-  run: "wkbdrv_run '{file}' '{nonce}'\n",
-  quit: "exit\n",
+  prime: bashDriver.prime,
+  ready: bashDriver.ready,
+  run: bashDriver.run,
+  quit: bashDriver.quit,
+  reset: bashDriver.reset,
   writeBytesCode: proc(bytes: openArray[byte]; path, marker: string): string =
     # \NNN octal escapes: printf resolves each before any %-scanning touches
     # the result, so an escaped '%' or '\' byte can never reopen a spec.
@@ -175,6 +160,15 @@ let bashSpec* = ReplSpec(
       result.add "printf '" & esc & "' >> \"" & path & "\"\n"
       i = j
     result.add "echo \"" & marker[0 ..< 3] & "\"\"" & marker[3 .. ^1] & "\"\n")
+
+let juliaSpec* = ReplSpec(
+  argv: @["julia", "--startup-file=no", "--history-file=no", "--banner=no", "--color=no"],
+  prime: juliaDriver.prime,
+  ready: juliaDriver.ready,
+  run: juliaDriver.run,
+  quit: juliaDriver.quit,
+  reset: juliaDriver.reset)
+  # no pty stager (writeBytesCode): a Julia session runs here, from a temp file
 
 proc probeWaitMs(spec: ReplSpec): int =
   if spec.launchTimeoutMs > 0: spec.launchTimeoutMs else: 120_000
@@ -316,18 +310,6 @@ proc advanceStart(s: Session) =
   else: discard
 
 var gRunSeq = 0   ## monotonic per-process counter -> a unique nonce per run
-
-proc extractOutput(acc, beginTok, endTok: string): string =
-  ## The lines between this run's BEGIN and END markers, trailing blanks dropped.
-  var lines: seq[string]
-  var collecting = false
-  for raw in acc.split('\n'):
-    let line = raw.strip(leading = false, trailing = true, chars = {'\r'})
-    if endTok in line: break
-    if collecting: lines.add(line)
-    if beginTok in line: collecting = true
-  while lines.len > 0 and strutils.strip(lines[^1]) == "": lines.setLen(lines.len - 1)
-  lines.join("\n")
 
 proc stageCode(s: Session; code, nonce: string): tuple[path: string; local: bool] =
   ## Where the interpreter reads this run's code from: the spec's stager (a

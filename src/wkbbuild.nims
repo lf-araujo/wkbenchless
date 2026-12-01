@@ -19,6 +19,14 @@ switch("path", wkbSrc)
 ## `import uirelays`, `import uirelays/…`, and `import widgets/…` resolve to it.
 switch("path", wkbSrc & "/vendor/uirelays")
 
+## wkb-babel (blocks, hashes, drivers, #+RESULTS): shared with Cartouche. The
+## local clone in WKB_PACKAGES wins, as `nimble develop` would; a vendored
+## copy (src/vendor/wkb-babel) is what a release from a fresh checkout uses.
+block:
+  let packages = getEnv("WKB_PACKAGES", getEnv("HOME") & "/Documents/OneDrive/Coding/wkb-packages")
+  if dirExists(packages & "/wkb-babel/src"): switch("path", packages & "/wkb-babel/src")
+  elif dirExists(wkbSrc & "/vendor/wkb-babel/src"): switch("path", wkbSrc & "/vendor/wkb-babel/src")
+
 ## Packages (folders in the user's extensions dir, see src/wkbextensions.nim):
 ## each folder and its src/ go on the module path, so a package imports its own
 ## modules and the packages it requires by name. Keep the dir rule in step with
