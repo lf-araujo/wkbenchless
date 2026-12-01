@@ -13,6 +13,8 @@
 ## same on both; the `wkbvterm` screen emulator is pure Nim and platform-free.
 
 import std/[strutils, os]
+from wkbbabel/results import stripAnsi   # the one copy (wkb-babel): #+RESULTS are cleaned the same
+export stripAnsi
 import wkbvterm
 export wkbvterm
 from uirelays import Color, color
@@ -466,8 +468,6 @@ proc readAvail(t: var Pty; b: var array[8192, char]): int =
     return m
   if n < 0: -1 else: 0
 
-proc stripAnsi*(s: string): string
-
 proc driverLine(s: string): bool =
   ## A session driver's own output: the run call's echo, the BEGIN/END markers,
   ## the ready ping. Every one carries "wkbdrv" (split in the driver's source,
@@ -597,24 +597,3 @@ proc nudgeRepaint*(t: Pty) =
   when not defined(windows):
     if t.master >= 0: discard kill(t.pid, cint(28))
 
-proc stripAnsi*(s: string): string =
-  ## Remove CSI (ESC[ ... final) and OSC (ESC] ... BEL) sequences and CRs.
-  var i = 0
-  while i < s.len:
-    let c = s[i]
-    if c == '\e' and i + 1 < s.len and s[i+1] == '[':
-      i += 2
-      while i < s.len and s[i] notin {'@'..'~'}: inc i
-      if i < s.len: inc i
-    elif c == '\e' and i + 1 < s.len and s[i+1] == ']':
-      i += 2
-      while i < s.len and s[i] notin {'\a', '\e'}: inc i
-      if i < s.len and s[i] == '\a': inc i
-    elif c == '\e':
-      i += 2
-    elif c == '\n' or c == '\t':
-      result.add c; inc i
-    elif c < ' ':
-      inc i
-    else:
-      result.add c; inc i

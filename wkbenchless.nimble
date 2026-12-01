@@ -2,7 +2,7 @@
 
 import std/os
 
-version       = "0.6.0"
+version       = "0.7.0"
 author        = "Luis F. Araujo"
 description   = "A native, deeply Nim-configurable literate editor: org-babel, LSP, interactive REPL sessions, org-src fontification -- a workbench-less alternative to heavier IDEs."
 license       = "MIT"
@@ -12,6 +12,7 @@ bin           = @["wkbenchless"]   # `wkbenchless ctl <verb>` drives a running e
 requires "nim >= 2.0.0"
 requires "pixie == 6.1.0"   # inline image decode (was vendored; never edited locally)
 requires "checksums"        # sha1/md5, extracted out of the stdlib (std/sha1, std/md5 deprecated)
+requires "https://github.com/lf-araujo/wkb-babel"   # the session drivers (its editor half is a package)
 # TextMate highlighting for R blocks (src/wkbmatter.nim); -d:wkbNoMatter leaves it out.
 requires "https://github.com/elcritch/matter >= 0.6.2"
 requires "https://github.com/fox0430/reni >= 0.2.0"

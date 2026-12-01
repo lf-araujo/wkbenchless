@@ -20,10 +20,10 @@ sessions or terminals*.
 
 * Features
 
-- *Org-babel*: ~C-c C-c~ runs a ~#+begin_src~ block in a persistent
-  ~:session~ and writes ~#+RESULTS:~. ~C-Enter~ sends the current line to the
-  current session.
-- *Sessions are live terminals*: R, Python, and bash run on a PTY we own. The
+- *Org-babel* (the [[https://github.com/lf-araujo/wkb-babel][wkb-babel]] package): ~C-c C-c~ runs a ~#+begin_src~
+  block in a persistent ~:session~ and writes ~#+RESULTS:~. ~C-Enter~ sends the
+  current line to the current session.
+- *Sessions are live terminals*: R, Python, Julia and bash run on a PTY we own. The
   bottom pane is a live terminal — type at it interactively /and/ run blocks
   against the same process (shared state). ~C-c s~ cycles sessions/terminals,
   ~C-c k~ opens a bash session.
@@ -196,6 +196,7 @@ addChannel("~/src/my-channel")                     # or a folder
 
 | Package              | What it adds                                                    |
 |----------------------+-----------------------------------------------------------------|
+| wkb-babel            | org-babel: C-c C-c, run-all/run-stale, :cache (required: its drivers run the sessions) |
 | wkb-export           | org to notebook HTML, LaTeX PDF and Beamer PDF via pandoc       |
 | wkb-org-tracked      | Word .docx <-> org with tracked changes as CriticMarkup         |
 | wkb-references       | citation context, BibTeX and Zotero lookups                     |

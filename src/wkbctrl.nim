@@ -8,7 +8,7 @@
 ##   "eval\t<lang>\t<session>\n<code>" -> run <code> in that session, return output
 ##   "command\t<name>"             -> run a registered command
 ##   "diff\t<title>\n<OLD>\x1e<NEW>" -> open the side-by-side diff view
-##   "blocks"                      -> list #+begin_src blocks
+##   (extensions add verbs: wkb-babel's blocks, run-block, run-all, ...)
 ##
 ## Cross-platform via std/net (works on Windows too, unlike the old AF_UNIX
 ## transport). The chosen port + a random token are written to a user-private
@@ -284,57 +284,6 @@ proc handleImpl(app: var App; req: string): string =
     # `ln` is a 0-based index; gotoLine is 1-based, so pass +1.
     app.ed.gotoLine(clamp(ln, 0, app.ed.getLineCount() - 1) + 1, 0)
     result = "ok: goto " & $(ln + 1)
-  of "run-block":                        # run the src block at/containing 1-based <line> or named
-    # Position + run in ONE request (so the cursor is right when babel runs), the
-    # editor's own C-c C-c: executes in the block's :session and writes #+RESULTS.
-    # parts[1] is a 1-based line number OR a #+name: — names survive the line
-    # shifts that result insertions cause, so agents don't re-list blocks
-    # before every run (roadmap item, 2026-10-20).
-    var ln = -1
-    if parts.len > 1 and parts[1].len > 0:
-      try: ln = parseInt(parts[1]) - 1
-      except ValueError:
-        let want = parts[1]
-        let total = app.ed.getLineCount()
-        var i = 0
-        while i < total and ln < 0:
-          let t = strutils.strip(app.ed.getLineText(i))
-          if t.toLowerAscii.startsWith("#+name:") and
-             strutils.strip(t[7 .. ^1]) == want:
-            var j = i + 1
-            while j < min(i + 4, total):
-              let l2 = strutils.strip(app.ed.getLineText(j)).toLowerAscii
-              if l2.startsWith("#+begin_src") or l2.startsWith("```"):
-                ln = j; break
-              inc j
-          inc i
-        if ln < 0: return "error: no src block named '" & want & "'"
-    else:
-      ln = app.ed.currentLine
-    ln = clamp(ln, 0, app.ed.getLineCount() - 1)
-    # `blocks` reports the header line; babel wants a body line.
-    let low = strutils.strip(app.ed.getLineText(ln)).toLowerAscii
-    if low.startsWith("#+begin_src") or low.startsWith("```"):
-      ln = min(ln + 1, app.ed.getLineCount() - 1)
-    app.ed.gotoLine(ln + 1, 0)           # `ln` is 0-based; gotoLine is 1-based
-    let flags = if parts.len > 2: parts[2] else: ""
-    app.lastJobIds.setLen(0)
-    if "--deps" in flags:                # the block after its stale dependencies
-      result = babelExecuteDeps(app)
-      if result.startsWith("queued") and app.lastJobIds.len == 0:
-        result = "error: " & app.msg     # e.g. a :cache hit with nothing to do
-    else:
-      if "--force" in flags: babelExecuteForce(app) else: babelExecute(app)
-      # Queued, not run: reply with the job id(s) at once (the client waits on them).
-      result = if app.lastJobIds.len > 0: "queued: jobs " & app.lastJobIds.mapIt($it).join(" ")
-               else: "ok: " & app.msg      # nothing to run (cache hit) or an error
-  of "run-all":                          # queue EVERY src block; reply with the job ids
-    result = babelExecuteBuffer(app)
-  of "run-stale":                        # queue the stale blocks only (make-style)
-    result = runStale(app)
-    if app.lastJobIds.len == 0: result = "ok: " & app.msg
-  of "infer-deps":                       # infer R :depends headers from the code
-    result = "ok: " & inferBlockDeps(app)
   of "status":                           # status\t<id>: state line, then output once done
     let id = if parts.len > 1: (try: parseInt(parts[1]) except: 0) else: 0
     result = jobStatus(app, id)
@@ -364,24 +313,10 @@ proc handleImpl(app: var App; req: string): string =
           app.jobs[i].job.state = jsInterrupted
           app.jobs[i].job.output = "(session restarted)"
           app.jobs[i].job.finished = epochTime()
-          if app.jobs[i].kind == jkBlock:
-            var aj = app.jobs[i]
-            finishBabelJob(app, aj)
-            app.jobs[i] = aj
-          else: app.jobs[i].applied = true
+          finishJob(app, i)
       result = "ok: session '" & key & "' killed; respawns on next use"
     else:
       result = "(no session '" & key & "')"
-  of "blocks":
-    let total = app.ed.getLineCount()
-    var i = 0
-    while i < total:
-      let ln = strutils.strip(app.ed.getLineText(i))
-      let low = ln.toLowerAscii
-      if low.startsWith("#+begin_src") or low.startsWith("```{r"):
-        result.add $(i + 1) & ": " & ln & "\n"
-      inc i
-    if result.len == 0: result = "(no src blocks)"
   of "bib":                                # search BibTeX for citation keys
     let q = if parts.len > 1 and parts[1].len > 0: parts[1] else: strip(body)
     if q.len == 0: return "(usage: bib <query> | bib --insert <query> | bib --extract [path])"

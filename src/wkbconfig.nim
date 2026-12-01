@@ -48,8 +48,7 @@ proc configure*(app: var App) =
   bindkey("C-Space", "complete")        # LSP completion
   bindkey("F1", "show-help")            # help for word at cursor
   bindkey("C-Enter", "run-line")        # send the current line to the session
-  bindkey("C-c C-c", "babel-execute")   # run the org src block
-  bindkey("C-c C-b", "run-all")         # run EVERY src block, top to bottom
+  # C-c C-c (run the src block) and C-c C-b (run all) come with wkb-babel
   bindkey("C-c e", "src-edit-block")    # zoom into the block (org-edit-special)
   bindkey("C-c b", "src-edit-block")
   bindkey("C-c t", "src-edit-session")  # tangle all same-session blocks
