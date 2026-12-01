@@ -86,7 +86,7 @@ jobs:
       - name: Run tests
         run: |
           # Package tests live in the packages' repos (v0.6.0 ships none).
-          tests="test_bib test_cite test_collab_diverge test_diff test_file_palette
+          tests="test_bib test_cite test_cite_context test_collab_diverge test_diff test_file_palette
                  test_hist test_remote_login test_landmark test_regex
                  test_rmd_fold test_search test_session_view test_tmuxctl
                  test_utf8_cursor"

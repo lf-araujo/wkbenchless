@@ -30,6 +30,7 @@ type
     line*: int          ## 1-based line where the paragraph starts
     para*: string       ## the paragraph text (single spaced-joined string)
     mtime*: Time        ## the file's mtime (newest wins on dedup)
+    older*: seq[string] ## "file:line" of earlier versions merged into this one
   ProseIndex* = Table[string, seq[Occurrence]]
 
 const
@@ -222,6 +223,19 @@ proc jaccard(a, b: HashSet[string]): float =
   if a.len == 0 or b.len == 0: return 0.0
   (a * b).len.float / (a + b).len.float
 
+proc overlap(a, b: HashSet[string]): float =
+  ## Share of the shorter paragraph's words that the other one also has. An
+  ## edited draft (sentences added or trimmed) keeps most of its words, so this
+  ## stays high where Jaccard drops; unrelated paragraphs citing the same key
+  ## score well below.
+  if a.len == 0 or b.len == 0: return 0.0
+  (a * b).len.float / min(a.len, b.len).float
+
+proc sameParagraph(a, b: HashSet[string]): bool =
+  ## Two versions of one paragraph: near-identical, or one a light edit of the
+  ## other (drafts, backups, text reused in another paper).
+  jaccard(a, b) >= 0.85 or overlap(a, b) >= 0.85
+
 # ---- index build + lookup --------------------------------------------------
 
 proc corpusRoots*(currentFile: string): seq[string] =
@@ -250,8 +264,9 @@ proc corpusFiles(roots: seq[string]): seq[string] =
 
 proc buildProseIndex*(roots: seq[string]): ProseIndex =
   ## Walk ROOTS, split each file into body paragraphs, and index every paragraph
-  ## by the citekeys it contains. Near-identical paragraphs (across draft
-  ## versions) collapse to the newest. wordSets are computed once per paragraph
+  ## by the citekeys it contains. Versions of one paragraph (drafts, backups,
+  ## text reused in another paper) collapse to the newest; the others are kept
+  ## as `older` locations. wordSets are computed once per paragraph
   ## (the dedup compares cached sets, not re-tokenised strings).
   var wsBy: Table[string, seq[HashSet[string]]]   # parallel to result[key]
   for f in corpusFiles(roots):
@@ -273,9 +288,16 @@ proc buildProseIndex*(roots: seq[string]): ProseIndex =
         if key notin result: result[key] = @[]; wsBy[key] = @[]
         var dup = -1
         for idx in 0 ..< result[key].len:         # dedup vs cached wordSets
-          if jaccard(ws, wsBy[key][idx]) >= 0.85: dup = idx; break
+          if sameParagraph(ws, wsBy[key][idx]): dup = idx; break
         if dup >= 0:
-          if occ.mtime > result[key][dup].mtime: result[key][dup] = occ; wsBy[key][dup] = ws
+          let here = fabs & ":" & $line
+          if occ.mtime > result[key][dup].mtime:  # the newer version wins
+            var newer = occ
+            let prev = result[key][dup]
+            newer.older = prev.older & @[prev.file & ":" & $prev.line]
+            result[key][dup] = newer; wsBy[key][dup] = ws
+          else:
+            result[key][dup].older.add here
         else:
           result[key].add occ; wsBy[key].add ws
 
@@ -316,10 +338,35 @@ proc shorten(s: string; n: int): string =
 # Zotero's itemNotes. The two SQLite files are opened `immutable=1` -- no copy,
 # no lock fight, works whether Zotero is running or not.
 
+proc zoteroPrefsDataDir(): string =
+  ## The data folder Zotero itself was told to use (Settings > Advanced > Files
+  ## and Folders), from its profile's prefs.js -- for a library kept elsewhere
+  ## than ~/Zotero, e.g. in a synced folder.
+  let profiles =
+    when defined(macosx): getHomeDir() / "Library/Application Support/Zotero/Profiles"
+    elif defined(windows): getEnv("APPDATA") / "Zotero" / "Zotero" / "Profiles"
+    else: getHomeDir() / ".zotero" / "zotero"
+  if not dirExists(profiles): return
+  for kind, prof in walkDir(profiles):
+    let prefs = prof / "prefs.js"
+    if not fileExists(prefs): continue
+    var dataDir = ""
+    var useIt = false
+    for line in (try: readFile(prefs) except IOError: "").splitLines:
+      if "\"extensions.zotero.useDataDir\", true" in line: useIt = true
+      elif "\"extensions.zotero.dataDir\"" in line:
+        let parts = line.split('"')
+        if parts.len >= 4: dataDir = parts[3].replace("\\\\", "\\")
+    if useIt and dataDir.len > 0 and fileExists(dataDir / "zotero.sqlite"): return dataDir
+
 proc zoteroDir*(): string =
+  ## gZoteroDir (config), $ZOTERO_DIR, the folder Zotero's settings name, else
+  ## Zotero's default ~/Zotero.
   if gZoteroDir.len > 0: return expandTilde(gZoteroDir)
   let env = getEnv("ZOTERO_DIR")
   if env.len > 0: return expandTilde(env)
+  let pref = zoteroPrefsDataDir()
+  if pref.len > 0: return pref
   getHomeDir() / "Zotero"
 
 proc zoteroDbs(): tuple[zt, bbt: string] =
@@ -498,8 +545,15 @@ proc formatProse*(key: string; occs: seq[Occurrence]; homeDir = ""): string =
            " paragraph" & (if occs.len == 1: "" else: "s") & " you've written:\n"
   for o in occs:
     var f = o.file
-    if homeDir.len > 0 and f.startsWith(homeDir): f = "~" & f[homeDir.len .. ^1]
+    if homeDir.len > 0 and f.startsWith(homeDir):
+      f = "~/" & f[homeDir.len .. ^1].strip(trailing = false, chars = {'/', '\\'})
     result.add "\n" & f & ":" & $o.line & "\n  " & shorten(o.para, 500) & "\n"
+    if o.older.len > 0:                         # earlier versions, not repeated
+      var where: seq[string]
+      for w in o.older[0 ..< min(3, o.older.len)]: where.add w.extractFilename
+      if o.older.len > 3: where.add "…"
+      result.add "  (+" & $o.older.len & " earlier version" &
+                 (if o.older.len == 1: "" else: "s") & ": " & where.join(", ") & ")\n"
 
 proc formatNotes*(key: string; notes: seq[string]): string =
   ## Rendering of Zotero notes for a key.
@@ -516,7 +570,8 @@ proc formatPaper*(key: string; papers: seq[tuple[path, preview: string]];
   result = "@" & key & " — paper full text:\n"
   for p in papers:
     var f = p.path
-    if homeDir.len > 0 and f.startsWith(homeDir): f = "~" & f[homeDir.len .. ^1]
+    if homeDir.len > 0 and f.startsWith(homeDir):
+      f = "~/" & f[homeDir.len .. ^1].strip(trailing = false, chars = {'/', '\\'})
     result.add "\n" & f & "\n  " & p.preview.replace("\n", "\n  ") & "\n"
 
 proc markInProse*(hits: var seq[SearchHit]; currentFile: string) =
