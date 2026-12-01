@@ -823,6 +823,7 @@ proc main() =
     if params.len > 0 and params[0] == "edit-diff":   # Claude Code hook entry point
       quit(editDiff(params[1 .. ^1]))
     if params.len > 0 and params[0] == "nim-host":    # warm `nimteractive` session
+      autoBuild = true            # its first use builds the warm compiler (us, warmnim-build)
       quit(nimHost())
     if params.len > 0 and params[0] == "warmnim-build":   # build the warm Nim compiler (background)
       quit(buildWarmnim())

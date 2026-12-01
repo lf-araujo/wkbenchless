@@ -91,7 +91,7 @@ jobs:
                  test_rmd_fold test_search test_session_view test_tmuxctl
                  test_utf8_cursor"
           if [ "$RUNNER_OS" != "Windows" ]; then
-            tests="$tests test_async_session test_blocks test_ssh_reconnect
+            tests="$tests test_async_session test_nimcache test_ssh_reconnect
                    test_pandoc_ast test_pkgmeta test_pkgmgr test_ptysize
                    test_synedit_render test_vmconfig test_vterm test_wkbmatter"
           fi

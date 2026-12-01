@@ -111,7 +111,12 @@ type WarmCompiler* = ref object
   p: Process
   key: string
 
-var startedBuild = false
+var
+  startedBuild = false
+  autoBuild* = false
+    ## the editor sets it: a first use builds the warm compiler in the
+    ## background by running the editor again (`warmnim-build`). Off in any
+    ## other program, which would only run itself again.
 
 proc trace(msg: string) =
   ## WKB_WARMNIM_LOG=<file>: what the warm compiler client does, one line each.
@@ -126,7 +131,7 @@ proc trace(msg: string) =
 proc ensureBuild() =
   ## First use: build the warm compiler in the background (the editor binary's
   ## `warmnim-build`); until it is ready, sessions use plain `nim c`.
-  if startedBuild or warmnimState() != "": return
+  if not autoBuild or startedBuild or warmnimState() != "": return
   startedBuild = true
   try:
     discard startProcess(getAppFilename(), args = ["warmnim-build"],
