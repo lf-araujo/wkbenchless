@@ -14,7 +14,7 @@ background service, no Electron.
 Written in Nim on [[https://github.com/nim-lang/uirelays][uirelays]] (custom
 rendering, no GTK/Qt), so it targets Linux/macOS/Windows. Your configuration is
 *plain Nim* — commands are Nim procs; keybindings, languages, and themes are
-data. ~C-c r~ reloads an interpreted config instantly, and ~M-x rebuild~
+data. ~C-c r~ applies your config in the running editor, and ~M-x rebuild~
 recompiles the app and restarts /in place/, *without dropping your running
 sessions or terminals*.
 
@@ -93,21 +93,10 @@ Prebuilt binaries for Linux/macOS are attached to each
 
 * Configuration
 
-There are two config files, each with its own way to apply changes:
-
-| File                                  | Runs as               | Apply with                   | Reaches                                |
-|---------------------------------------+-----------------------+------------------------------+----------------------------------------|
-| ~~/.config/wkbenchless/config.nims~   | Interpreted (Nim VM)  | ~C-c r~ / ~M-x reload-config~ | The host API in ~src/wkbhost.nim~      |
-| ~~/.config/wkbenchless/wkbconfig.nim~ | Compiled into the app | ~M-x rebuild~                | The whole editor model (~App~)         |
-
-*Interpreted config.* ~M-x edit-config~ (~C-c f~) opens it, creating it from a
+Your configuration is one file, ~~/.config/wkbenchless/config.nim~ (~WKB_CONFIG=<file>~
+points elsewhere). ~M-x edit-config~ (~C-c f~) opens it, creating it from a
 template the first time. It handles keybindings, remote methods, settings,
-themes, and commands and hooks written as Nim procs. ~C-c r~ applies it in the
-running editor in a fraction of a second, with no compiler needed, and sessions
-carry on. A reload starts again from the compiled config, so deleting a line
-undoes it (except ~addExecPath~ and ~applyTheme~, which last until the next
-restart or theme change). If the file has an error, the status bar shows it with
-its line number, and the previous config stays active.
+themes, package channels, and commands and hooks written as Nim procs:
 
 #+begin_src nim
 import wkbhost
@@ -116,43 +105,45 @@ import std/strutils
 defineRemoteMethod("gpu", "env SHELL=/bin/sh qsub -I -q gpu -l ncpus=8")
 setOpt("gRemoteLaunchTimeout", 600)
 
-proc shoutFileName*() =              # exported, so the host can call it
+proc shoutFileName*() =             # exported: named in defcommand below
   status(currentFile().toUpperAscii)
 defcommand("shout-file-name", "Show the file name in capitals", "shoutFileName")
 bindkey("C-c d", "shout-file-name")
 #+end_src
 
-Pure stdlib modules work (~strutils~, ~sequtils~, ~tables~, ...). Modules that call
-native code do not (~std/os~, ~std/times~): the host API has ~envVar~ and
-~formatNow~ instead. The config runs on the editor's main thread, so a loop that
-never ends freezes the editor. Calling ~quit~ is reported as a config error.
-~WKB_VM_CONFIG=<file>~ points elsewhere.
+*It is compiled, once.* The editor compiles the file into a library, cached
+until the file (or a ~.nim~ beside it, or the editor) changes, so a start just
+loads it -- a few milliseconds, however much it imports. After an edit, ~C-c r~
+(~M-x reload-config~) compiles and applies it in the running editor; sessions
+carry on. A changed file found at startup compiles in the background while the
+window is already up. A reload starts again from the built-in defaults, so
+deleting a line undoes it (except ~addExecPath~ and ~applyTheme~, which last
+until the next restart or theme change). A config that does not compile, or
+that fails while it loads, is reported in the status bar and the previous one
+stays active; a command that raises shows its error there too.
 
-*Compiled config.* ~M-x edit-compiled-config~ opens ordinary Nim with full access
-to the editor model. The complete default keymap, the languages, and the themes
-all live there. The first use creates it from the default ~src/wkbconfig.nim~;
-whenever it exists, builds compile it /in place of/ the default (~config.nims~),
-so a ~nimble install~ed binary is configurable too. Apply changes with
-~M-x rebuild~ (recompile & restart — your open sessions and terminals survive).
-~WKB_USER_CONFIG=<file>~ points elsewhere; ~nimble release~ ignores it
-(~WKB_NO_USER_CONFIG=1~) so a shared binary carries the default config.
+*No toolchain needed.* The editor carries Nim's compiler and standard library
+and compiles the config itself, with [[https://repo.or.cz/tinycc.git][libtcc]] (the
+Tiny C Compiler as a library) doing the C. It looks for ~libtcc~ beside the
+binary, in ~~/.local/lib~, the system library folders or ~WKB_LIBTCC~; tinycc
+builds with ~./configure --prefix=$HOME/.local && make && make install~. Without
+libtcc it uses ~nim~ from your PATH (~WKB_NIM~ picks one); with neither, the
+config runs in Nim's VM inside the editor, which costs a second or more at
+each start (more for each stdlib module it imports).
 
-*Building the VM.* The VM needs Nim's compiler sources, including their ~dist/~
-directory, at build time only. Official Nim installs have them. Otherwise, as
-with Homebrew's Nim, the build fetches the matching source tarball once into
+*Deeper changes* -- anything that needs the editor model (~App~) directly, such
+as new languages or REPLs -- go in a package (below): a local one is just a
+folder in ~~/.config/wkbenchless/extensions/~ with a ~proc extend*(app: var App)~,
+compiled in by ~M-x rebuild~. A ~config.nims~ from earlier versions is moved to
+~config.nim~ on first start (the old file is kept as ~config.nims.bak~); its API
+is the same.
+
+*Building the editor's compiler.* It needs Nim's compiler sources, including their
+~dist/~ directory, at build time only. Official Nim installs have them. Otherwise,
+as with Homebrew's Nim, the build fetches the matching source tarball once into
 ~~/.cache/wkbenchless/nim-src~ (~WKB_NIM_SRC=<dir>~ overrides this). With no
-sources, or with ~WKB_NO_VM_CONFIG=1~, the build still works and config changes
-go through ~M-x rebuild~. The stdlib the VM needs is embedded in the binary,
-which adds about 10 MB.
-
-#+begin_src nim
-proc configure*(app: var App) =
-  bindkey("C-c d", "insert-date")
-  registerRepl("python", pySpec)                 # teach it a language
-  registerTheme("mine", [rgb(0x1e1e2e), …16…])   # add a base16 theme
-  addExecPath("~/.local/bin")                    # extend PATH for sessions
-  addHook("startup", proc(a: var App) = a.msg = "ready")
-#+end_src
+sources, or with ~WKB_NO_VM_CONFIG=1~, the editor has no compiler of its own and
+compiles the config with ~nim~ from your PATH.
 
 Sessions and terminals inherit a PATH seeded from your *login shell*
 (~$SHELL -lc~), so they find R / python / latex even when launched from a GUI;
@@ -185,7 +176,7 @@ verbs only rebuild with ~--rebuild~, so several changes cost one build.
 
 A /channel/ is a git repo (or a local folder) with a ~channel.json~ listing
 packages by name, repo URL and what they require. The public channel,
-[[https://github.com/lf-araujo/wkbenchless-packages][wkbenchless-packages]], is read by default; add more in ~config.nims~ (a later
+[[https://github.com/lf-araujo/wkbenchless-packages][wkbenchless-packages]], is read by default; add more in ~config.nim~ (a later
 channel overrides a same-named package, so a private one can shadow a public
 one):
 

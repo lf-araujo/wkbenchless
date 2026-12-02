@@ -102,22 +102,8 @@ when defined(linux) and not defined(wkbX11) and
 when not defined(wkbNoMatter):
   switch("define", "wkbMatter")
 
-## User config: ~/.config/wkbenchless/wkbconfig.nim (XDG_CONFIG_HOME, or
-## %APPDATA% on Windows) is compiled in place of src/wkbconfig.nim when it exists,
-## so a nimble-installed build can be configured without touching its package
-## dir. M-x edit-compiled-config seeds it from the default; M-x rebuild compiles it.
-## WKB_USER_CONFIG=<file> overrides the location; WKB_NO_USER_CONFIG=1 skips it
-## (`nimble release` sets that, so a shared binary carries the default config).
-block:
-  var userCfg = getEnv("WKB_USER_CONFIG")
-  if userCfg.len == 0:
-    let base =
-      if defined(windows): getEnv("APPDATA")
-      elif getEnv("XDG_CONFIG_HOME").len > 0: getEnv("XDG_CONFIG_HOME")
-      else: getEnv("HOME") & "/.config"
-    if base.len > 0: userCfg = base & "/wkbenchless/wkbconfig.nim"
-  if getEnv("WKB_NO_USER_CONFIG").len == 0 and userCfg.len > 0 and fileExists(userCfg):
-    switch("define", "wkbUserConfig=" & userCfg)
+## The user's config is config.nim, compiled separately into a cached library
+## at runtime (src/wkbnativeconfig.nim): it never enters this build.
 
 ## Interpreted config (M-x reload-config): wkbvmconfig.nim embeds Nim's VM, which
 ## needs the compiler sources, including their dist/ directory. That directory
@@ -144,6 +130,11 @@ block:
     if hasCompilerSrc(nimSrc):
       switch("path", nimSrc)
       switch("define", "wkbVmConfig")
+      # The built-in builder (wkbnimc: the compiler's back end + libtcc) adds
+      # its own share to every build of the editor; WKB_NO_NIMC=1 leaves it out.
+      if getEnv("WKB_NO_NIMC").len == 0:
+        switch("define", "nimcore")
+        switch("define", "wkbNimc")
     else:
       echo "note: no Nim compiler sources at " & nimSrc &
         "; building without the interpreted config (set WKB_NIM_SRC)"

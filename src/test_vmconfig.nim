@@ -1,6 +1,6 @@
 ## The interpreted config: reload applies changes in place, a removed line goes
 ## away, and a broken config leaves the active one untouched. Needs a build with
-## the VM (see config.nims); otherwise there is nothing to test.
+## the VM (see src/wkbbuild.nims); otherwise there is nothing to test.
 when not defined(wkbVmConfig):
   echo "vmconfig: skipped (built without the VM)"
 else:
@@ -8,9 +8,10 @@ else:
   import std/[os, strutils, tables]
 
   let dir = getTempDir() / "wkb-test-vmconfig"
+  removeDir(dir)                    # no config left over from an earlier run
   createDir(dir)
-  let cfg = dir / "config.nims"
-  putEnv("WKB_VM_CONFIG", cfg)
+  let cfg = dir / "config.nim"
+  putEnv("WKB_CONFIG", cfg)
 
   proc write(src: string) = writeFile(cfg, "import wkbhost\n" & src)
 
@@ -147,7 +148,7 @@ defcommand("bump", "Bump", "bump")
   # Host helpers stand in for std/os and std/times, which the VM cannot run.
   write """proc dated*() =
   insertText(formatNow("yyyy"))
-  status(envVar("WKB_VM_CONFIG"))
+  status(envVar("WKB_CONFIG"))
 defcommand("dated", "Dated", "dated")
 """
   doAssert reload().startsWith("config reloaded"), app.msg

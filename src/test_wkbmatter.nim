@@ -1,5 +1,7 @@
-## test_wkbmatter -- Matter as SynEdit's code styler, on real R. Needs the
-## optional engine, so without `-d:wkbMatter` it only reports that it skipped.
+## test_wkbmatter -- Matter as SynEdit's code styler: R, Python, Julia, bash and
+## Nim blocks, a language alias, and a grammar dropped into the user's grammars
+## folder. Needs the optional engine, so without `-d:wkbMatter` it only reports
+## that it skipped.
 ##   nim c -r -d:wkbMatter --hints:off src/test_wkbmatter.nim
 
 when not defined(wkbMatter):
@@ -26,6 +28,19 @@ else:
   windowRelays.restoreState = proc () = discard
   windowRelays.setClipRect = proc (r: Rect) = discard
 
+  # A user grammar, in a grammars folder made before the first install (the
+  # folder is read once): a toy language with one keyword and ; comments.
+  let cfgRoot = getTempDir() / "wkb_test_matter_cfg"
+  removeDir(cfgRoot)
+  putEnv("XDG_CONFIG_HOME", cfgRoot)
+  when defined(windows): putEnv("APPDATA", cfgRoot)
+  createDir(userGrammarDir())
+  writeFile(userGrammarDir() / "toy.tmLanguage.json", """{
+    "scopeName": "source.toy", "name": "Toy", "fileTypes": ["toy"],
+    "patterns": [
+      {"match": "\\bfrob\\b", "name": "keyword.control.toy"},
+      {"match": ";.*$", "name": "comment.line.toy"}]}""")
+
   let area = rect(0, 0, 900, 700)
   const doc = "#+begin_src R\n# note\nx <- mean(y, na.rm = TRUE)\nif (x > 1) z <- \"one\n  two\"\nw <- 12\n#+end_src\n"
   var s = createSynEdit(Font(1))
@@ -42,6 +57,34 @@ else:
   check "string", at("one") == TokenClass.StringLit
   check "a string carries across lines", at("two") == TokenClass.StringLit
   check "the directive stays a directive", at("#+begin_src") == TokenClass.Directive
+
+  # -- the other built-in languages, and the user's grammar ---------------------
+  const more = "#+begin_src python\ndef f(x):  # py note\n    return 'hi'\n#+end_src\n" &
+    "#+begin_src jl\nfunction g(x) # jl note\n  \"julia str\"\nend\n#+end_src\n" &
+    "#+begin_src bash\nif [ -n \"$x\" ]; then echo sh-str; fi # sh note\n#+end_src\n" &
+    "#+begin_src nim\nproc h*(x: int) = echo \"nim str\"  # nim note\n#+end_src\n" &
+    "#+begin_src toy\nfrob it ; toy note\n#+end_src\n"
+  var m = createSynEdit(Font(1))
+  install(m)
+  m.lang = langOrg
+  m.setText(more)
+  render(m, area, false)
+  template inMore(needle: string): TokenClass = m.getCell(more.find(needle)).s
+  check "python keyword", inMore("def f") == TokenClass.Keyword
+  check "python string", inMore("hi'") == TokenClass.StringLit
+  check "python comment", inMore("# py note") == TokenClass.Comment
+  check "julia (alias jl) keyword", inMore("function g") == TokenClass.Keyword
+  check "julia string", inMore("julia str") == TokenClass.StringLit
+  check "julia comment", inMore("# jl note") == TokenClass.Comment
+  check "bash keyword", inMore("if [") == TokenClass.Keyword
+  check "bash comment", inMore("# sh note") == TokenClass.Comment
+  check "nim keyword", inMore("proc h") == TokenClass.Keyword
+  check "nim string", inMore("nim str") == TokenClass.StringLit
+  check "nim comment", inMore("# nim note") == TokenClass.Comment
+  check "user grammar keyword", inMore("frob it") == TokenClass.Keyword
+  check "user grammar comment", inMore("; toy note") == TokenClass.Comment
+  check "languages listed", "toy" in matterLanguages() and "python" in matterLanguages()
+  removeDir(cfgRoot)
 
   if paramCount() >= 1:
     proc usNow(): int64 = getMonoTime().ticks div 1000

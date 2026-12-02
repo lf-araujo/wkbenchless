@@ -79,7 +79,6 @@ type
     ctlReturnSet*: bool                   ## ctlReturnTab is pending
     curLang*, curSession*: string         ## the session objects/help track
     docLang*: string                      ## the buffer's LSP languageId ("" = none)
-    lsp*: Table[string, LspClient]        ## langId -> language server
     font*: Font
     bigFont*: Font                        ## larger font for org headers/headings
     fontSize*: int                        ## desired editor font size (host applies)
@@ -205,7 +204,6 @@ var
   gObjectsQuery*: Table[string, string]   ## langId -> code listing the env
   gHelpQuery*: Table[string, string]      ## langId -> code, {word} substituted
   gRebuildCmd*: string                    ## shell command M-x rebuild runs
-  gLspServers*: Table[string, string]     ## langId -> server command (argv, space-split)
   gThemes*: seq[AppTheme]                 ## themes the config registers (palette picks one)
   gExtraPaths*: seq[string]               ## dirs to prepend to PATH (config; ~ ok)
   gLoadLoginPath* = true                  ## seed PATH from the login shell at startup
@@ -291,7 +289,7 @@ var gOptions*: Table[string, OptionEntry]
 
 template registerOption*(name: string; variable: typed) =
   ## Make a package's global `variable` (string, int or bool) settable from
-  ## config.nims as `setOpt(name, value)`.
+  ## config.nim as `setOpt(name, value)`.
   when variable is string:
     gOptions[name] = OptionEntry(kind: okString,
       setStr: proc(v: string) = variable = v,
@@ -695,6 +693,37 @@ proc isPrefix*(chord: string): bool =
     if k.startsWith(chord & " "): return true
 
 # -- buffers ---------------------------------------------------------------
+from std/unicode import runeAt, toUTF8
+
+func shortPath*(path, home: string): string =
+  ## A file's location the way fish/nicy prompts show it: the home folder as
+  ## `~`, every folder but the last cut to its first letter (keeping a leading
+  ## dot), then the file name: `/home/me/Documents/OneDrive/Coding/wkbenchless/
+  ## src/x.nim` -> `~/D/O/C/w/src/x.nim`. "" stays "".
+  if path.len == 0: return ""
+  var p = path.replace('\\', '/')
+  var h = home.replace('\\', '/')
+  if h.len > 1 and h.endsWith('/'): h.setLen(h.len - 1)
+  var prefix = ""
+  if h.len > 0 and (p == h or p.startsWith(h & "/")):
+    prefix = "~"
+    p = p[h.len .. ^1]
+  let parts = p.split('/')
+  var outParts: seq[string]
+  for i, part in parts:
+    if i == 0 and part.len == 0:
+      outParts.add ""                       # the root of an absolute path
+    elif part.len == 0:
+      discard
+    elif i >= parts.len - 2:                # the last folder and the file name
+      outParts.add part
+    elif part[0] == '.' and part.len > 1:
+      outParts.add part[0 .. 1]
+    else:
+      outParts.add part.runeAt(0).toUTF8     # a whole first character (UTF-8)
+  result = prefix & outParts.join("/")
+  if prefix.len == 0 and result.len == 0: result = "/"
+
 proc bufName*(b: BufferState): string =
   if b.filePath.len > 0: extractFilename(b.filePath) else: "*scratch*"
 
@@ -1084,64 +1113,9 @@ proc showHelp*(app: var App) =
   app.help.setText("Help: " & w & "\n\n" & outp)
   app.msg = "help: " & w
 
-# -- LSP completion --------------------------------------------------------
-proc prefixBeforeCursor(app: App): string =
-  let line = app.ed.getLineText(app.ed.currentLine)
-  let upto = min(app.ed.currentCol, line.len)
-  var s = upto
-  while s > 0 and isWordChar(line[s - 1]): dec s
-  line[s ..< upto]
-
-proc getLspClient*(app: var App; lang: string): LspClient =
-  let key = lang.toLowerAscii
-  if app.lsp.hasKey(key) and app.lsp[key] != nil: return app.lsp[key]
-  if not gLspServers.hasKey(key): return nil
-  let root = if app.filePath.len > 0: parentDir(app.filePath) else: getCurrentDir()
-  let c = startLsp(gLspServers[key], uriOf(root))
-  if c != nil: app.lsp[key] = c
-  c
-
-proc lspComplete*(app: var App) =
-  if app.docLang.len == 0:
-    app.msg = "no LSP language (open a source file)"; return
-  let c = getLspClient(app, app.docLang)
-  if c == nil:
-    app.msg = "no LSP server for " & app.docLang & " (not installed?)"; return
-  let uri = if app.filePath.len > 0: uriOf(app.filePath) else: "file:///wkbenchless-scratch"
-  c.syncDoc(uri, app.docLang, app.ed.fullText())
-  let items = c.completion(uri, app.ed.currentLine, app.ed.currentCol)
-  if items.len == 0: app.msg = "no completions"; return
-  let pre = prefixBeforeCursor(app)
-  var filtered: seq[string]
-  for it in items:
-    if pre.len == 0 or it.toLowerAscii.startsWith(pre.toLowerAscii): filtered.add it
-  app.completionItems = if filtered.len > 0: filtered else: items
-  app.completionPrefix = pre
-  app.completionSel = 0
-  app.completionActive = true
-  app.msg = $app.completionItems.len & " completions"
-
-proc autoComplete*(app: var App) =
-  ## Non-intrusive completion refresh for always-on mode: no "no completions"
-  ## noise, dismisses itself when there's nothing (useful) to show.
-  if app.docLang.len == 0: app.completionActive = false; return
-  let pre = prefixBeforeCursor(app)
-  if pre.len < 2:                     # wait for a couple of chars before firing
-    app.completionActive = false; return
-  let c = getLspClient(app, app.docLang)
-  if c == nil: app.completionActive = false; return
-  let uri = if app.filePath.len > 0: uriOf(app.filePath) else: "file:///wkbenchless-scratch"
-  c.syncDoc(uri, app.docLang, app.ed.fullText())
-  let items = c.completion(uri, app.ed.currentLine, app.ed.currentCol)
-  var filtered: seq[string]
-  for it in items:
-    if it.toLowerAscii.startsWith(pre.toLowerAscii) and it != pre: filtered.add it
-  if filtered.len == 0: app.completionActive = false; return
-  app.completionItems = filtered
-  app.completionPrefix = pre
-  app.completionSel = 0
-  app.completionActive = true
-
+# -- completion popup -------------------------------------------------------
+# Filled by a package (wkb-lsp: completion as you type); the popup, its keys and
+# accepting an item live here so any provider can use them.
 proc completionAccept*(app: var App) =
   app.completionActive = false
   if app.completionSel < 0 or app.completionSel >= app.completionItems.len: return
@@ -3486,7 +3460,15 @@ proc recompileConfig*(app: var App) =
     var buildCmd = gRebuildCmd
     if not fileExists(dir / "src" / "wkbenchless.nim") and fileExists(dir / "wkbenchless.nim"):
       buildCmd = buildCmd.replace("src/wkbenchless.nim", "wkbenchless.nim")   # nimble layout
+    # A machine that rebuilds has `nim`, and the rebuilt editor compiles
+    # config.nim with it. The VM and the built-in builder (Nim's compiler
+    # inside the editor, ~20 s of every build) exist for machines without
+    # `nim`, so a rebuild leaves them out; nimble install and the releases keep
+    # them. WKB_REBUILD_FULL=1 keeps them in a rebuild too.
+    let lean = getEnv("WKB_REBUILD_FULL").len == 0 and getEnv("WKB_NO_VM_CONFIG").len == 0
+    if lean: putEnv("WKB_NO_VM_CONFIG", "1")
     let (outp, code) = runCmd(buildCmd, workingDir = dir)
+    if lean: delEnv("WKB_NO_VM_CONFIG")
     if code != 0:
       stderr.write("-- rebuild FAILED --\n$ " & buildCmd & "\n" & outp & "\n")
       # surface the first real error line in the status bar
@@ -3529,67 +3511,48 @@ proc execReload*(app: var App) =
     app.msg = "rebuild: exec failed (" & app.reloadBin & ")"   # only if execv failed
     app.reloadPending = false
 
-const defaultConfigSrc = staticRead("wkbconfig.nim")   ## seeds the user config
-const defaultVmConfigSrc = staticRead("vmconfig_default.nims")  ## seeds config.nims
-var gVmReload*: proc(app: var App): string  ## reload config.nims (set by wkbvmconfig)
+const defaultConfigTemplate = staticRead("vmconfig_default.nims")  ## seeds config.nim
+var gConfigReload*: proc(app: var App): string  ## M-x reload-config (set by the loader)
 
-proc userConfigPath*(): string =
-  ## The user's config, compiled in place of src/wkbconfig.nim when it exists
-  ## (config.nims): ~/.config/wkbenchless/wkbconfig.nim, or WKB_USER_CONFIG.
-  let env = getEnv("WKB_USER_CONFIG")
+proc userConfigFile*(): string =
+  ## The user's one config file: ~/.config/wkbenchless/config.nim, or WKB_CONFIG.
+  ## Compiled into a cached library (wkbnativeconfig); interpreted by the VM
+  ## where no `nim` is installed (wkbvmconfig). Deep changes go in a package.
+  let env = getEnv("WKB_CONFIG")
   if env.len > 0: expandTilde(env)
-  else: getConfigDir() / "wkbenchless" / "wkbconfig.nim"
+  else: getConfigDir() / "wkbenchless" / "config.nim"
 
-proc userVmConfigPath*(): string =
-  ## The interpreted config: ~/.config/wkbenchless/config.nims, or WKB_VM_CONFIG.
-  let env = getEnv("WKB_VM_CONFIG")
-  if env.len > 0: expandTilde(env)
-  else: getConfigDir() / "wkbenchless" / "config.nims"
+proc migrateConfigNims*(): bool =
+  ## A config.nims from the interpreted-config days becomes config.nim (same
+  ## API); the old file is kept as config.nims.bak. True when it moved.
+  let nims = userConfigFile().changeFileExt("nims")
+  if fileExists(userConfigFile()) or not fileExists(nims): return false
+  try:
+    copyFile(nims, userConfigFile())
+    moveFile(nims, nims & ".bak")
+    true
+  except OSError, IOError: false
 
-proc seedVmConfig*(): bool =
-  ## Create config.nims from the built-in template if it does not exist yet.
+proc seedConfig*(): bool =
+  ## Create config.nim from the built-in template if it does not exist yet.
   ## True when the file exists afterwards (created now or already there).
-  let p = userVmConfigPath()
+  let p = userConfigFile()
   if fileExists(p): return true
   try:
     createDir(p.parentDir)
-    writeFile(p, defaultVmConfigSrc)
+    writeFile(p, defaultConfigTemplate)
     true
   except OSError, IOError:
     false
 
-proc editCompiledConfig*(app: var App) =
-  ## Open the compiled config (edit, then M-x rebuild). Looks in
-  ## ~/.config/wkbenchless first, seeding it on first use from the source tree's
-  ## src/wkbconfig.nim (else the default built into this binary); falls back to
-  ## the source tree's own file if the config dir can't be written.
-  if app.editMode != emNone: app.msg = "exit src-edit first (C-c e)"; return
-  var p = userConfigPath()
-  var note = ""
-  if not fileExists(p):
-    let srcCfg = resolveBuildDir() / "src" / "wkbconfig.nim"
-    try:
-      createDir(p.parentDir)
-      writeFile(p, if fileExists(srcCfg): readFile(srcCfg) else: defaultConfigSrc)
-      note = "created " & p & " -- "
-    except OSError, IOError:
-      p = srcCfg
-  if not fileExists(p): app.msg = "config not found: " & userConfigPath(); return
-  app.filePath = p
-  app.ed.lang = fileExtToLanguage(".nim")
-  app.ed.loadFromFile(p)
-  app.docLang = "nim"
-  app.msg = note & "editing compiled config -- apply with M-x rebuild"
-
 proc editConfig*(app: var App) =
-  ## Open the interpreted config, seeding it on first use. A build without the
-  ## VM has no interpreted config, so this opens the compiled one instead.
-  if gVmReload == nil: editCompiledConfig(app); return
+  ## Open the config, seeding it on first use.
   if app.editMode != emNone: app.msg = "exit src-edit first (C-c e)"; return
-  let p = userVmConfigPath()
+  discard migrateConfigNims()
+  let p = userConfigFile()
   var note = ""
   if not fileExists(p):
-    if not seedVmConfig():
+    if not seedConfig():
       app.msg = "could not create " & p; return
     note = "created " & p & " -- "
   app.filePath = p
@@ -3599,11 +3562,11 @@ proc editConfig*(app: var App) =
   app.msg = note & "editing config -- apply with C-c r (M-x reload-config)"
 
 proc reloadConfig*(app: var App) =
-  ## Apply config.nims in the running editor: no rebuild, no restart.
-  if gVmReload == nil:
-    app.msg = "reload-config: this build has no VM -- use M-x rebuild"
+  ## Apply config.nim in the running editor: no rebuild, no restart.
+  if gConfigReload == nil:
+    app.msg = "reload-config: this build cannot load a config (no nim, no VM)"
   else:
-    app.msg = gVmReload(app)
+    app.msg = gConfigReload(app)
 
 # -- terminal / panel ------------------------------------------------------
 var gTerminalDir*: string   ## config override for the terminal cwd ("" = auto)
@@ -3810,9 +3773,6 @@ proc registerBuiltins*() =
   gRepls["julia"] = juliaSpec
   gRebuildCmd = detectRebuildCmd()   # config may override before first rebuild
 
-  gLspServers["nim"] = "nimlangserver"
-  gLspServers["python"] = "pylsp"
-  gLspServers["r"] = "R --no-echo -e languageserver::run()"
   gObjectsQuery["bash"] = "compgen -v | sort | head -60\n"
 
   gObjectsQuery["r"] =
@@ -3893,7 +3853,6 @@ proc registerBuiltins*() =
   defcommand("rebuild", "Rebuild the app & restart", recompileConfig)
   defcommand("refresh-objects", "Objects: refresh from session", refreshObjects)
   defcommand("show-help", "Help: for word at cursor", showHelp)
-  defcommand("complete", "LSP: complete at cursor", lspComplete)
   defcommand("ghost-accept", "Accept the inline (ghost-text) completion", ghostAccept)
   defcommand("ghost-dismiss", "Dismiss the inline (ghost-text) completion", ghostDismiss)
   defcommand("toggle-src-edit", "Toggle objects/help (src-edit)", toggleSrcEdit)
@@ -3903,10 +3862,9 @@ proc registerBuiltins*() =
   defcommand("src-edit-session", "Src-edit: tangle this session's blocks", srcEditSession)
   defcommand("focus-next", "Focus next pane", focusNext)
   defcommand("switch-session", "Switch to next session", switchSession)
-  defcommand("edit-config", "Edit config (interpreted, config.nims)", editConfig)
-  defcommand("edit-compiled-config", "Edit compiled config (wkbconfig.nim)", editCompiledConfig)
+  defcommand("edit-config", "Edit the config (config.nim)", editConfig)
   defcommand("reload-config", "Reload config (no rebuild, no restart)", reloadConfig)
-  registerCtlVerb("reload-config", "-- apply config.nims (no rebuild, no restart)",
+  registerCtlVerb("reload-config", "-- apply config.nim (no rebuild, no restart)",
     proc(app: var App; args: seq[string]; body: string): string =
       reloadConfig(app)
       app.msg)
@@ -3914,8 +3872,8 @@ proc registerBuiltins*() =
     proc(app: var App; args: seq[string]; body: string): string =
       recompileConfig(app)
       app.msg)
-  # The full keymap lives in wkbconfig.nim so every binding is visible and
-  # editable in one place (M-x edit-config, then C-c r). These two are a
+  # The default keymap lives in wkbconfig.nim (the built-in defaults); a user
+  # changes it in config.nim (M-x edit-config, then C-c r). These two are a
   # recovery net kept here: a config that removes its binds can still open the
   # palette (and from there reload-config/edit-config) and quit.
   bindkey("M-x", "palette")

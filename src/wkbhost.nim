@@ -1,4 +1,5 @@
-## wkbenchless host API for the interpreted config (config.nims).
+## wkbenchless host API for config.nim run in the VM fallback (no libtcc, no
+## `nim`); the compiled config uses src/wkbhost_native.nim, the same API.
 ##
 ## These are the signatures a config compiles against. The bodies are stubs:
 ## wkbvmconfig.nim binds each one to native code when the VM loads the config.
@@ -12,7 +13,7 @@
 proc bindkey*(chord, command: string) = discard
   ## Bind a chord ("C-c d", "M-x") to a command name.
 proc unbindkey*(chord: string) = discard
-  ## Remove a binding, including one made by the compiled config.
+  ## Remove a binding, including a built-in one.
 proc defcommand*(name, label, procName: string) = discard
   ## Register a palette command that runs the config proc named `procName`.
   ## It takes no arguments and must be exported (`proc name*()`), or the config

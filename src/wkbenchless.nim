@@ -9,17 +9,13 @@
 import uirelays
 import uirelays/layout
 import wkbcore
-import std/macros
-const wkbUserConfig {.strdefine.} = ""   ## set by config.nims: ~/.config/wkbenchless/wkbconfig.nim
-macro importConfig(path: static string): untyped =
-  ## `import "<path>"` -- the user config by absolute path (import needs a literal).
-  nnkImportStmt.newTree(newLit(path))
-when wkbUserConfig.len > 0: importConfig(wkbUserConfig)
-else: import wkbconfig
+import wkbconfig           # the built-in defaults; the user's own is config.nim
 import wkbextensions
 import wkbagent           # agent verbs: symbols, find-symbol, check, build, nim-run ...
 import wkbpkg             # package manager: channels, package-install / -remove / ...
-when defined(wkbVmConfig): import wkbvmconfig
+import wkbnativeconfig     # config.nim, compiled to a cached library
+when defined(wkbVmConfig): import wkbvmconfig   # its fallback where it cannot be compiled
+when defined(wkbNimc): import wkbnimc   # `config-build`: Nim + libtcc inside the editor
 import wkbdesktop
 import wkbpty
 import wkbctrl
@@ -62,10 +58,8 @@ proc layoutSrcStr(sessionH, rightW, objectsH: int): string =   # 4-quadrant src 
   "  (status (lines 1)))"
 
 const dividerNames = ["divH1", "divH2", "divV", "divS"]
-const welcomePath = currentSourcePath().parentDir & "/../examples/welcome.org"
-const welcomeOrg =             # a nimble install has no examples/: a short stand-in
-  when fileExists(welcomePath): staticRead(welcomePath)
-  else: "#+title: wkbenchless\n\nM-x (Alt-x) lists every command; C-x C-f opens a file.\n"
+const welcomeOrg = staticRead("welcome.org")   ## the scratch buffer's welcome page
+  ## (in src/, so a nimble install carries it and M-x rebuild there embeds it too)
 
 proc langIdOf(ext: string): string =
   ## The LSP languageId for a file extension ("" = none).
@@ -822,6 +816,11 @@ proc main() =
     let asCtl = params.len > 0 and params[0] == "ctl"
     if params.len > 0 and params[0] == "edit-diff":   # Claude Code hook entry point
       quit(editDiff(params[1 .. ^1]))
+    if params.len > 1 and params[0] == "config-check": # trial-load a config library
+      quit(runConfigCheck(params[1], if params.len > 2: params[2] else: ""))
+    when defined(wkbNimc):
+      if params.len > 0 and params[0] == "config-build":  # compile config.nim, in-process
+        quit(runConfigBuild(params[1 .. ^1]))
     if params.len > 0 and params[0] == "nim-host":    # warm `nimteractive` session
       autoBuild = true            # its first use builds the warm compiler (us, warmnim-build)
       quit(nimHost())
@@ -907,8 +906,8 @@ proc main() =
   registerAgentTools(app)   # core agent verbs (before packages, so one can override)
   registerPackageCommands(app)   # package-install / -remove / -upgrade / -list ...
   loadExtensions(app)       # packages + loose extensions, each with proc extend*(app)
-  # config.nims (the VM) runs right after the first frame, not here: compiling
-  # it takes a second or more, and the window should not wait for it.
+  # config.nim is loaded right after the first frame, not here: the window
+  # should not wait for it (a changed config compiles in the background).
   setupExecPath()           # seed PATH from the login shell (+ config paths)
   app.applyOrgStartup()     # #+STARTUP: latexpreview/inlineimages -- AFTER PATH
                             # is seeded, so latex/dvipng are found
@@ -929,8 +928,8 @@ proc main() =
       try: app.fontSize = max(8, min(48, parseInt(gState["fontSize"])))
       except ValueError: discard
   restoreChoices(app)
-  when not defined(wkbVmConfig): app.runHooks("startup")
-  var vmConfigPending = defined(wkbVmConfig)   # config.nims: after the first frame
+  var configNotStarted = true   # config.nim: loaded after the first frame
+  var startupHooksPending = true  # run once the config is in (its hooks too)
 
   # Resizable panels (the host owns the layout): pixel sizes for the draggable
   # panes, seeded from persisted UI state so they survive a restart and a hot
@@ -1500,15 +1499,14 @@ proc main() =
            linkAtCursor(app).len > 0:
         openLink(app)              # plain click on an org link follows it
       # Always-on completion: after a printable edit reaches the editor, refresh
-      # the suggestion popup (LSP languages only; no popup while overlays show).
+      # Completion providers (packages: wkb-lsp's popup, wkb-copilot's ghost
+      # text) hear about each typed char / backspace through "after-edit";
+      # they must not wait on a server here (see their tick hooks).
       if not overlay and app.focus == "editor" and app.docLang.len > 0:
-        # Refresh (or open) the popup after a typed char / backspace; autoComplete
-        # closes itself when there's nothing to show, so no explicit dismiss.
         let edited =
           (e.kind == TextInputEvent and not consumed) or
           (e.kind == KeyDownEvent and e.key == KeyBackspace)
         if edited:
-          autoComplete(app)
           app.runHooks("after-edit")   # Copilot ghost-text suggestion, etc.
     if cells.hasKey("session"):
       let r = cells["session"]
@@ -1670,27 +1668,28 @@ proc main() =
     if cells.hasKey("status") and app.searchActive:
       drawSearch(app, cells["status"], lineH, uiFont, uiLineH)
     elif cells.hasKey("status"):
-      # Sublime's status line: "Line X, Column Y" leads on the left, the
-      # indentation ("Spaces: N") sits at the right edge, in the smaller UI
-      # font; the file name, vim tag, jobs and messages ride along in between.
+      # A doom-modeline-style status line. Left: a thin bar showing where the
+      # visible lines sit in the buffer, then line:col, the vim mode, running
+      # jobs and the message. Right, inward from the edge: the status circle,
+      # the language, the indentation ("spc: 2") and the file's location in
+      # fish/nicy style (~/D/O/C/wkbenchless/README.org). The left text is cut
+      # with an ellipsis rather than run under the right side.
       let sr = cells["status"]
       fillRect(sr, statusBg)
       let ty = sr.y + (sr.h - uiLineH) div 2
-      let name = if app.filePath.len > 0: extractFilename(app.filePath) else: "*scratch*"
-      let dirty = if app.ed.changed: " [+]" else: ""
-      let vimTag =
-        if not app.vimEnabled: ""
-        elif app.vimMode == vmInsert: "-- INSERT --   "
-        else: "-- NORMAL --   "
-      let jobsTag = runningJobsLabel(app)
-      let left = "Line " & $(app.ed.currentLine + 1) & ", Column " & $(app.ed.currentCol + 1)
-      discard drawText(uiFont, sr.x + 6, ty,
-        left & vimTag &
-        (if jobsTag.len > 0: "   [jobs: " & jobsTag & "]" else: "") &
-        (if app.msg.len > 0: "   " & app.msg else: ""),
-        statusFg, statusBg)
-      # right side, outward from the edge: the status circle, the language,
-      # "Spaces: N", and (only when buffer tabs are off) the file name
+      # -- position bar: the track is the whole buffer, the thumb what is visible
+      let barW = 6
+      let track = rect(sr.x + 6, sr.y + 3, barW, max(4, sr.h - 6))
+      fillRect(track, blend(statusBg, statusFg, 18))
+      block:
+        let total = max(1, app.ed.getLineCount())
+        let visible = clamp(app.ed.span, 1, total)
+        let thumbH = max(3, track.h * visible div total)
+        let room = track.h - thumbH
+        let maxFirst = max(1, total - visible)
+        let thumbY = track.y + room * min(app.ed.firstLine.int, maxFirst) div maxFirst
+        fillRect(rect(track.x, thumbY, barW, thumbH), blend(statusBg, statusFg, 70))
+      # -- right side, outward from the edge
       let circleR = 6
       let circleGap = 10              # padding on each side of the circle
       let circleW = circleR * 2 + circleGap
@@ -1703,19 +1702,32 @@ proc main() =
         for dy in -circleR .. circleR:
           let dx = sqrt(float(circleR*circleR - dy*dy)).int
           fillRect(rect(cx - dx, cy + dy, dx * 2, 1), circleColor)
-      let lang = langLabel(app)
-      let langW = measureText(uiFont, lang).w
-      discard drawText(uiFont, sr.x + sr.w - circleW - 8 - langW, ty, lang,
-                       statusFg, statusBg)
-      let spaces = "Spaces: " & $app.ed.tabSize
-      let spW = measureText(uiFont, spaces).w
-      discard drawText(uiFont, sr.x + sr.w - circleW - 18 - langW - spW, ty,
-                       spaces, statusFg, statusBg)
-      if not gBufferTabs:            # with tabs on, the tab shows the name
-        let nameW = measureText(uiFont, name & dirty).w
-        discard drawText(uiFont,
-                         sr.x + sr.w - circleW - 26 - langW - spW - nameW, ty,
-                         name & dirty, statusFg, statusBg)
+      let gap = 14
+      var rx = sr.x + sr.w - circleW - 8   # the right edge of the next item
+      for item in [langLabel(app), "spc: " & $app.ed.tabSize,
+                   (if app.filePath.len > 0: shortPath(app.filePath, getHomeDir())
+                    else: "*scratch*") & (if app.ed.changed: " [+]" else: "")]:
+        let w = measureText(uiFont, item).w
+        discard drawText(uiFont, rx - w, ty, item, statusFg, statusBg)
+        rx -= w + gap
+      # -- left side: position, mode, jobs, message -- cut to what fits
+      let vimTag =
+        if not app.vimEnabled: ""
+        elif app.vimMode == vmInsert: "   -- INSERT --"
+        else: "   -- NORMAL --"
+      let jobsTag = runningJobsLabel(app)
+      var left = $(app.ed.currentLine + 1) & ":" & $(app.ed.currentCol + 1) & vimTag &
+        (if jobsTag.len > 0: "   [jobs: " & jobsTag & "]" else: "") &
+        (if app.msg.len > 0: "   " & app.msg else: "")
+      let lx = track.x + barW + 8
+      let room = rx + gap - 12 - lx
+      if measureText(uiFont, left).w > room:
+        while left.len > 0 and measureText(uiFont, left & "\u2026").w > room:
+          var n = left.len - 1              # drop one whole UTF-8 character
+          while n > 0 and (left[n].ord and 0xC0) == 0x80: dec n
+          left.setLen(n)
+        left.add "\u2026"
+      discard drawText(uiFont, lx, ty, left, statusFg, statusBg)
 
     if app.completionActive:
       drawCompletion(app, editorRect, lineH)
@@ -1776,20 +1788,26 @@ proc main() =
 
     refresh()
 
-    when defined(wkbVmConfig):
-      if vmConfigPending:                  # the window is up: now config.nims
-        vmConfigPending = false
-        let pathsBefore = gExtraPaths.len
-        vmConfigStartup(app)
-        if gExtraPaths.len != pathsBefore: setupExecPath()   # its addExecPath dirs
-        restoreChoices(app)
-        app.runHooks("startup")            # once, with the config's hooks in
-        needRedraw = true
+    if configNotStarted:                   # the window is up: now config.nim
+      configNotStarted = false
+      let pathsBefore = gExtraPaths.len
+      if nativeConfigAvailable(): nativeConfigStartup(app)
+      else:
+        when defined(wkbVmConfig): vmConfigStartup(app)   # no nim: the VM
+      if gExtraPaths.len != pathsBefore: setupExecPath()   # its addExecPath dirs
+      restoreChoices(app)
+      needRedraw = true
+    if nativeConfigTick(app):              # a background compile finished
+      restoreChoices(app)
+      needRedraw = true
+    if startupHooksPending and not configNotStarted and not configPending():
+      startupHooksPending = false
+      app.runHooks("startup")              # once, with the config's hooks in
+      needRedraw = true
 
   stopControl()                          # a real quit: drop instances/<pid>
   for t in app.terminals.mitems: closePty(t.pty)
   for s in app.sessions.values: closeSession(s)
-  for c in app.lsp.values: shutdownLsp(c)
   closeFont(font)
 
 when isMainModule:

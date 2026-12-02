@@ -1,6 +1,8 @@
-## Interpreted user config: ~/.config/wkbenchless/config.nims, run in-process by
-## Nim's VM (compiler/nimeval), so M-x reload-config applies it with no rebuild
-## and no restart. The compiled wkbconfig.nim stays for deep App access.
+## The fallback for the user config where no `nim` is installed: config.nim
+## run in-process by Nim's VM (compiler/nimeval), the same API as the compiled
+## config (wkbnativeconfig). Slower to start -- the VM compiles the config and
+## its imports from source on every launch -- so a machine with `nim` uses the
+## compiled library instead.
 ##
 ## The host API is the stub module wkbhost.nim; every stub is bound to native
 ## code below (see spike/DESIGN.md for the model and its gotchas). The VM needs
@@ -15,95 +17,28 @@
 import compiler/[ast, vmdef, vm, nimeval, llstream, lineinfos, options, msgs]
 import wkbcore
 import wkbpkg               # gChannels / addChannel
+import wkbconfigshared      # baseline, queued requests, option setters
+import wkbstdlib            # the embedded stdlib, unpacked to the cache
 import std/[os, tables, strutils, hashes, sequtils, times]
 
-const
-  hostApiSrc = staticRead("wkbhost.nim")
-  nimLibRoot = findNimStdLibCompileTime()
-
-proc collectStdlib(): seq[tuple[rel, text: string]] {.compileTime.} =
-  ## The parts of the stdlib a config can reach, as (relative path, source).
-  result.add ("system.nim", staticRead(nimLibRoot / "system.nim"))
-  for sub in ["system", "core", "pure", "std", "posix", "windows", "wrappers"]:
-    if dirExists(nimLibRoot / sub):
-      for f in walkDirRec(nimLibRoot / sub):
-        if f.endsWith(".nim"):
-          result.add (f[nimLibRoot.len + 1 .. ^1], staticRead(f))
-
-const embeddedLib = collectStdlib()
-const libStamp = NimVersion & "-" & toHex(hash(hostApiSrc) !& embeddedLib.len, 8)
+const hostApiSrc = staticRead("wkbhost.nim")
+const hostStamp = toHex(hash(hostApiSrc), 8)
 
 type
   VmConfigError = object of CatchableError
-  Baseline = object
-    ## Everything a config can change, as the compiled config left it.
-    commands: OrderedTable[string, wkbcore.Command]
-    keymap: Table[string, string]
-    hooks: Table[string, seq[Hook]]
-    remoteMethods: Table[string, string]
-    extraPaths: seq[string]
-    margins: Table[string, int]
-    corpusRoots: seq[string]
-    terminalDir, zoteroDir: string
-    remoteTimeout, latexDpi: int
-    bufferTabs: bool
-    channels: seq[string]
-    optionRestores: seq[proc()]   ## package options (registerOption), as they were
 
 var
   gInterp: Interpreter          ## the config now active (nil = none)
-  gBase: Baseline
-  gLoading = false              ## queue requests instead of applying them
-  gOps: seq[Hook]               ## requests queued by the config being loaded
   gProcRefs: seq[string]        ## config procs named by defcommand/addHook
-  gLiveApp: ptr App             ## the editor, while a config proc runs
 
-proc captureBaseline() =
-  gBase = Baseline(commands: gCommands, keymap: gKeymap, hooks: gHooks,
-    remoteMethods: gRemoteMethods, extraPaths: gExtraPaths,
-    margins: gReadingMargins, corpusRoots: gCorpusRoots,
-    terminalDir: gTerminalDir, zoteroDir: gZoteroDir,
-    remoteTimeout: gRemoteLaunchTimeout, latexDpi: gLatexDpi,
-    bufferTabs: gBufferTabs, channels: gChannels)
-  for _, o in gOptions: gBase.optionRestores.add o.save()
-
-proc restoreBaseline() =
-  gCommands = gBase.commands
-  gKeymap = gBase.keymap
-  gHooks = gBase.hooks
-  gRemoteMethods = gBase.remoteMethods
-  gExtraPaths = gBase.extraPaths
-  gReadingMargins = gBase.margins
-  gCorpusRoots = gBase.corpusRoots
-  gTerminalDir = gBase.terminalDir
-  gZoteroDir = gBase.zoteroDir
-  gRemoteLaunchTimeout = gBase.remoteTimeout
-  gLatexDpi = gBase.latexDpi
-  gBufferTabs = gBase.bufferTabs
-  gChannels = gBase.channels
-  for restore in gBase.optionRestores: restore()
-
-proc vmRuntimeDir(): string =
-  ## The directory holding the unpacked stdlib and host API, created on first
-  ## use. The stamp changes with the Nim version and the embedded files.
-  result = getCacheDir() / "wkbenchless" / ("vm-" & libStamp)
-  let marker = result / ".complete"
-  if fileExists(marker): return
-  for (rel, text) in embeddedLib:
-    let dest = result / "lib" / rel
-    createDir(dest.parentDir)
-    writeFile(dest, text)
-  createDir(result / "host")
-  writeFile(result / "host" / "wkbhost.nim", hostApiSrc)
+proc vmHostDir(): string =
+  ## The host API stub, beside the shared unpacked stdlib (wkbstdlib).
+  result = getCacheDir() / "wkbenchless" / ("vm-host-" & hostStamp)
+  if fileExists(result / "wkbhost.nim"): return
+  createDir(result)
+  writeFile(result / "wkbhost.nim", hostApiSrc)
   # implementRoutine matches on the nimble package name of the stub's directory.
-  writeFile(result / "host" / "wkbenchless.nimble", "")
-  writeFile(marker, libStamp)
-
-proc whenLoaded(op: Hook) =
-  ## Queue a request while a config loads; apply it at once from a config proc.
-  {.cast(gcsafe).}:
-    if gLoading: gOps.add op
-    elif gLiveApp != nil: op(gLiveApp[])
+  writeFile(result / "wkbenchless.nimble", "")
 
 proc callConfigProc(a: var App; procName: string) =
   ## Run a parameterless config proc. Its errors reach the status bar.
@@ -119,40 +54,6 @@ proc callConfigProc(a: var App; procName: string) =
     discard gInterp.callRoutine(routine, @[])
   except VmConfigError as e:
     a.msg = "config: " & e.msg.splitLines()[0]
-
-proc packageOption(name: string; kind: OptionKind): bool =
-  ## A setting a package registered (registerOption) with this type.
-  gOptions.hasKey(name) and gOptions[name].kind == kind
-
-proc optionSaver(name: string): proc() =
-  ## Snapshot a package option before a trial set; nil if it is not one.
-  if gOptions.hasKey(name): gOptions[name].save() else: nil
-
-proc setStringOption(name, value: string): bool =
-  result = true
-  case name
-  of "gTerminalDir": gTerminalDir = value
-  of "gZoteroDir": gZoteroDir = value
-  else:
-    if packageOption(name, okString): gOptions[name].setStr(value)
-    else: result = false
-
-proc setIntOption(name: string; value: int): bool =
-  result = true
-  case name
-  of "gRemoteLaunchTimeout": gRemoteLaunchTimeout = value
-  of "gLatexDpi": gLatexDpi = value
-  else:
-    if packageOption(name, okInt): gOptions[name].setInt(value)
-    else: result = false
-
-proc setBoolOption(name: string; value: bool): bool =
-  result = true
-  case name
-  of "gBufferTabs": gBufferTabs = value
-  else:
-    if packageOption(name, okBool): gOptions[name].setBool(value)
-    else: result = false
 
 proc bindHostApi(i: Interpreter) =
   template host(name: string; body: untyped) =
@@ -241,19 +142,10 @@ proc bindHostApi(i: Interpreter) =
   host("formatNow"):
     setResult(a, now().format(getString(a, 0)))
 
-proc applyNewExecPaths() =
-  ## addExecPath after startup: setupExecPath has already run, so extend PATH.
-  let current = getEnv("PATH").split(PathSep)
-  var added: seq[string]
-  for dir in gExtraPaths:
-    let full = if dir.startsWith("~"): expandTilde(dir) else: dir
-    if full notin current and full notin added: added.add full
-  if added.len > 0: putEnv("PATH", (added & current).join($PathSep))
-
 proc loadVmConfig*(app: var App; atStartup = false): string =
   ## Evaluate the config and, if that succeeds, commit it. Returns the message
   ## for the status bar. A failure leaves the active config untouched.
-  let path = userVmConfigPath()
+  let path = userConfigFile()
   if not fileExists(path):
     restoreBaseline()
     if gInterp != nil:
@@ -266,10 +158,10 @@ proc loadVmConfig*(app: var App; atStartup = false): string =
   gProcRefs = @[]
   gLoading = true
   try:
-    let lib = vmRuntimeDir() / "lib"
+    let lib = stdlibDir()
     fresh = createInterpreter(path,
       [lib, lib / "pure", lib / "core", lib / "pure" / "collections",
-       lib.parentDir / "host", path.parentDir])
+       vmHostDir(), path.parentDir])
     fresh.registerErrorHook(proc(config: ConfigRef; info: TLineInfo; msg: string;
                                  sev: Severity) {.gcsafe.} =
       # The compiler reports errors from speculative `compiles` checks too, with
@@ -310,10 +202,11 @@ proc reloadVmConfig(app: var App): string =
 proc vmConfigStartup*(app: var App) =
   ## Called once, after the compiled config and the extensions.
   captureBaseline()
-  gVmReload = reloadVmConfig
+  gConfigReload = reloadVmConfig
   # First run: create config.nims from the template, so it is there to edit
   # and a reload never reports a missing file. A read-only config dir just
   # leaves the editor on its compiled defaults.
-  if seedVmConfig():
+  discard migrateConfigNims()
+  if seedConfig():
     let outcome = loadVmConfig(app, atStartup = true)
     if outcome.startsWith("config error"): app.msg = outcome

@@ -1,15 +1,15 @@
-## wkbenchless interpreted config: real Nim, run by the embedded VM.
+## wkbenchless config: real Nim, compiled by the editor into a cached library.
 ##
-## Press C-c r (M-x reload-config) to apply changes. There is no recompile and
-## no restart, and sessions keep running. If this file has an error, the status
-## bar shows it and the previous config stays active.
+## Press C-c r (M-x reload-config) to apply changes in the running editor:
+## sessions keep running. If this file has an error, the status bar shows it
+## and the previous config stays active.
 ##
-## Deep changes that need direct access to the editor model (App) still belong
-## in the compiled wkbconfig.nim (M-x edit-compiled-config, then M-x rebuild).
-## This file loads after it, so settings here win.
+## Deep changes that need the editor model (App) directly go in a package:
+## ~/.config/wkbenchless/extensions/<name>/ with a `proc extend*(app: var App)`.
 import wkbhost
-# Every import is compiled from source each time the editor starts (std/strutils
-# alone adds ~4 s), so import only what a command really needs.
+# Imports cost nothing at startup when the editor compiles this file (libtcc or
+# `nim` available). Without either it runs in a VM that recompiles every import
+# at each start (std/strutils alone adds ~4 s), so keep imports few.
 
 # Key bindings.
 # bindkey("C-c d", "insert-date")

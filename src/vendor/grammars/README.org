@@ -1,0 +1,15 @@
+#+title: Vendored TextMate grammars
+
+Embedded by =src/wkbmatter.nim= to highlight code blocks with Matter. Each is
+unchanged from its source; update by downloading the file again.
+
+| File                    | Scope          | Source (MIT licence)                                                                 |
+|-------------------------+----------------+--------------------------------------------------------------------------------------|
+| r.tmLanguage.json       | source.r       | microsoft/vscode, extensions/r/syntaxes/r.tmLanguage.json                            |
+| python.tmLanguage.json  | source.python  | microsoft/vscode, extensions/python/syntaxes/MagicPython.tmLanguage.json (MagicPython) |
+| julia.tmLanguage.json   | source.julia   | microsoft/vscode, extensions/julia/syntaxes/julia.tmLanguage.json (atom-language-julia) |
+| shell.tmLanguage.json   | source.shell   | microsoft/vscode, extensions/shellscript/syntaxes/shell-unix-bash.tmLanguage.json    |
+| nim.tmLanguage.json     | source.nim     | nim-lang/vscode-nim, syntaxes/nim.json                                               |
+
+More grammars, without a rebuild: drop any =.tmLanguage.json= or =.tmLanguage=
+(plist) file into =~/.config/wkbenchless/grammars/=.
