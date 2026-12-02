@@ -606,10 +606,20 @@ proc drawCompletion(app: App; area: Rect; lineH: int) =
   var chars = 8
   for i in 0 ..< rows: chars = max(chars, app.completionItems[i].len)
   let w = min(chars * (lineH div 2 + 1) + 16, area.w - 40)
-  let bx = area.x + 24
-  let by = area.y + 24
+  let h = rows * lineH + 8
+  # Under the word being typed: its first letter lines up with the items'
+  # (6 px in). Above the line when there is no room below; inside the editor.
+  let c = app.ed.cursorRect
+  var bx = area.x + 24
+  var by = area.y + 24
+  if c.h > 0:
+    bx = c.x - measureText(app.font, app.completionPrefix).w - 6
+    by = c.y + c.h
+    if by + h > area.y + area.h and c.y - h >= area.y: by = c.y - h
+  bx = max(area.x, min(bx, area.x + area.w - w))
+  by = max(area.y, min(by, area.y + area.h - h))
   let boxBg = app.theme.boxBg
-  fillRect(rect(bx, by, w, rows * lineH + 8), boxBg)
+  fillRect(rect(bx, by, w, h), boxBg)
   var y = by + 4
   for i in 0 ..< rows:
     let rowBg = if i == app.completionSel: app.theme.boxSelBg else: boxBg
