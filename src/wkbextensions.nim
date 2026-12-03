@@ -77,19 +77,22 @@ macro genLoadExtensions(): untyped =
 
   var imports = newStmtList()
   var calls = newStmtList()
-  proc addModule(file, alias: string) =
+  proc addModule(file, alias, source: string) =
     when defined(wkbListExtensions):         # nim c -d:wkbListExtensions ...
       hint("extension " & alias & ": " & file)
     imports.add nnkImportStmt.newTree(
       nnkImportAs.newTree(newLit(file), ident(alias)))
+    # the commands it registers say where they come from (describe shows it)
+    calls.add newAssignment(ident("gCommandSource"), newLit(source))
     calls.add newCall(newDotExpr(ident(alias), ident("extend")), ident("app"))
+    calls.add newAssignment(ident("gCommandSource"), newLit("core"))
   for n, p in ordered:
     var root = ""
     for i, q in pkgs:
       if q.name == p.name: root = pkgRoot[i]
-    addModule(root & "/" & p.dir & "/" & p.entry, "wkbpkg_" & $n)
-  for n, (_, file) in loose:
-    addModule(file, "wkbext_" & $n)
+    addModule(root & "/" & p.dir & "/" & p.entry, "wkbpkg_" & $n, p.name)
+  for n, (name, file) in loose:
+    addModule(file, "wkbext_" & $n, name)
   if calls.len == 0: calls.add nnkDiscardStmt.newTree(newEmptyNode())
   result = imports
   result.add newProc(

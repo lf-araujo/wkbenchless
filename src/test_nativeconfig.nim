@@ -66,7 +66,9 @@ writeFile(cfgDir / "config.nims", """
 import wkbhost
 import std/strutils          # free in a compiled config
 bindkey("C-c z", "hello")
-proc hello*() = status("hello " & "world".toUpperAscii)
+proc hello*() =
+  ## Greets the world, loudly.
+  status("hello " & "world".toUpperAscii)
 defcommand("hello", "Say hello", "hello")
 proc boom() = raise newException(ValueError, "boom!")
 defcommand("boom", "Raise", boom)
@@ -90,6 +92,9 @@ waitCompile()
 doAssert "loaded" in app.msg, app.msg
 doAssert gKeymap.getOrDefault("C-c z") == "hello"
 doAssert gCommands.hasKey("hello") and gCommands.hasKey("boom")
+# a config command's help: its proc's ## comment, from "config"
+doAssert gCommands["hello"].doc == "Greets the world, loudly.", gCommands["hello"].doc
+doAssert gCommands["hello"].source == "config"
 doAssert gLatexDpi == 222
 doAssert "/opt/wkb-test-bin" in gExtraPaths
 gCommands["hello"].run(app)

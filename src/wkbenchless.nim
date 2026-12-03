@@ -331,7 +331,8 @@ proc drawPalette(app: App; area: Rect; lineH: int) =
   top = clamp(top, 0, max(0, items.len - maxRows))
   let more = items.len - top - rows
   let countTag = if items.len > maxRows: "   (" & $(app.paletteSel + 1) & "/" & $items.len & ")" else: ""
-  let tailTxt = app.paletteQuery & countTag
+  let helpHint = if app.paletteMode == pmCommands: "   C-h: help" else: ""
+  let tailTxt = app.paletteQuery & countTag & helpHint
   let promptPx = boxW - 20 - measureText(app.font, tailTxt).w
   discard drawText(app.font, bx + 10, by + 8,
                    fitText(app, prompt, max(0, promptPx)) & tailTxt, app.theme.boxFg, boxBg)
@@ -584,6 +585,13 @@ proc handlePalette(app: var App; e: Event) =
       elif gPaletteFromCommands and app.paletteMode != pmCommands:
         gPaletteFromCommands = false
         paletteCmd(app)                     # back to M-x, on the command we left
+    of KeyH, KeyF1:
+      # C-h / F1 on the highlighted verb: its documentation, instead of running it
+      if app.paletteMode == pmCommands and (e.key == KeyF1 or CtrlPressed in e.mods):
+        let items = paletteEntries(app)
+        if app.paletteSel >= 0 and app.paletteSel < items.len:
+          app.paletteActive = false
+          describeCommand(app, items[app.paletteSel].id)
     of KeyV:
       # paste into the prompt (Ctrl-V / Cmd-V) -- a Tox ID is 76 chars,
       # nobody types that. Strip the newline a clipboard copy carries.
@@ -1118,6 +1126,11 @@ proc main() =
     if not consumed and suppressText:
       suppressText = false
       if e.kind == TextInputEvent: consumed = true   # the char after e.g. "C-c e"
+    # *Help* is read-only: q closes it (and goes back to where it was opened)
+    if not consumed and app.focus == "editor" and app.isHelpBuffer and
+       not app.paletteActive and not app.searchActive and e.kind == KeyDownEvent and
+       e.key == KeyQ and e.mods * {CtrlPressed, AltPressed, GuiPressed} == {}:
+      closeHelp(app); consumed = true; suppressText = true
     if not consumed:
       if app.searchActive and e.kind in {KeyDownEvent, TextInputEvent}:
         handleSearch(app, e); consumed = true

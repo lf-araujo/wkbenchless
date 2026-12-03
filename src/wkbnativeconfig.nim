@@ -24,7 +24,9 @@ import wkbpkg               # addChannel
 import std/[os, osproc, strutils, hashes, dynlib, times, tables, streams]
 when defined(wkbNimc): import wkbnimc   # the compiler + libtcc, in the editor
 
-const apiSrc = staticRead("wkbhost_native.nim")
+const
+  apiSrc = staticRead("wkbhost_native.nim")
+  docSrc = staticRead("wkbdoc.nim")      ## the config's defcommand reads ## docs with it
 const libExt = when defined(windows): ".dll" elif defined(macosx): ".dylib" else: ".so"
 
 type
@@ -32,7 +34,7 @@ type
     ## The order and types must match HostApi in wkbhost_native.nim.
     bindkey: proc(chord, command: cstring) {.cdecl.}
     unbindkey: proc(chord: cstring) {.cdecl.}
-    defcommand: proc(name, label: cstring; id: cint) {.cdecl.}
+    defcommand: proc(name, label, doc: cstring; id: cint) {.cdecl.}
     addHook: proc(event: cstring; id: cint) {.cdecl.}
     defineRemoteMethod: proc(name, loginCmd: cstring) {.cdecl.}
     addExecPath: proc(dir: cstring) {.cdecl.}
@@ -97,7 +99,7 @@ proc nativeConfigAvailable*(): bool = builtIn() or nimExe().len > 0
 proc libKey(): string =
   ## Everything the library depends on: the config and its sibling .nim files,
   ## the API, this editor build and the Nim that compiles it.
-  var h: Hash = hash(apiSrc) !& hash(CompileDate & CompileTime & NimVersion)
+  var h: Hash = hash(apiSrc) !& hash(docSrc) !& hash(CompileDate & CompileTime & NimVersion)
   let dir = configFile().parentDir
   if dirExists(dir):
     for f in walkFiles(dir / "*.nim"):
@@ -117,9 +119,9 @@ proc compileCommand(target: string; forceNim = false): (string, seq[string]) =
   ## The builder process and its arguments: the editor itself (its compiler +
   ## libtcc, `config-build`) when it can, else the system's `nim`.
   createDir(cacheRoot() / "api")
-  if not fileExists(cacheRoot() / "api" / "wkbhost.nim") or
-     readFile(cacheRoot() / "api" / "wkbhost.nim") != apiSrc:
-    writeFile(cacheRoot() / "api" / "wkbhost.nim", apiSrc)
+  for (file, src) in [("wkbhost.nim", apiSrc), ("wkbdoc.nim", docSrc)]:
+    if not fileExists(cacheRoot() / "api" / file) or readFile(cacheRoot() / "api" / file) != src:
+      writeFile(cacheRoot() / "api" / file, src)
   if builtIn() and not forceNim:
     let exe = if gCheckExe.len > 0: gCheckExe else: getAppFilename()
     (exe, @["config-build", configFile(), target, cacheRoot() / "nimcache-tcc",
@@ -148,10 +150,13 @@ proc hBindkey(chord, command: cstring) {.cdecl.} =
 proc hUnbindkey(chord: cstring) {.cdecl.} =
   let c = s(chord)
   whenLoaded(proc(x: var App) = gKeymap.del(c))
-proc hDefcommand(name, label: cstring; id: cint) {.cdecl.} =
-  let n = s(name); let l = s(label); let call = loader.loadingCall
+proc hDefcommand(name, label, doc: cstring; id: cint) {.cdecl.} =
+  let n = s(name); let l = s(label); let d = s(doc); let call = loader.loadingCall
   whenLoaded(proc(x: var App) =
-    defcommand(n, l, proc(z: var App) = callNative(z, call, id)))
+    let saved = gCommandSource
+    gCommandSource = "config"
+    registerCommand(n, l, proc(z: var App) = callNative(z, call, id), d)
+    gCommandSource = saved)
 proc hAddHook(event: cstring; id: cint) {.cdecl.} =
   let e = s(event); let call = loader.loadingCall
   whenLoaded(proc(x: var App) =
@@ -217,7 +222,7 @@ var gApi = HostApi(bindkey: hBindkey, unbindkey: hUnbindkey, defcommand: hDefcom
 proc nop1(a: cstring) {.cdecl.} = discard
 proc nop2(a, b: cstring) {.cdecl.} = discard
 proc nopId(a: cstring; id: cint) {.cdecl.} = discard
-proc nopDef(a, b: cstring; id: cint) {.cdecl.} = discard
+proc nopDef(a, b, c: cstring; id: cint) {.cdecl.} = discard
 proc nopInt(a: cstring; v: int64) {.cdecl.} = discard
 proc nopCint(a: cstring; v: cint) {.cdecl.} = discard
 var gCheckFile = ""             ## the current file, as the real load will see it

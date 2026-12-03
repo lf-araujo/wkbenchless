@@ -14,6 +14,7 @@
 ## changes, not at each start.
 
 import std/macros
+from wkbdoc import docOf     # a command's help: its proc's ## comment
 
 type
   Fn = proc() {.nimcall.}
@@ -21,7 +22,7 @@ type
     ## The order and types must match HostApi in wkbnativeconfig.nim.
     bindkey: proc(chord, command: cstring) {.cdecl.}
     unbindkey: proc(chord: cstring) {.cdecl.}
-    defcommand: proc(name, label: cstring; id: cint) {.cdecl.}
+    defcommand: proc(name, label, doc: cstring; id: cint) {.cdecl.}
     addHook: proc(event: cstring; id: cint) {.cdecl.}
     defineRemoteMethod: proc(name, loginCmd: cstring) {.cdecl.}
     addExecPath: proc(dir: cstring) {.cdecl.}
@@ -71,12 +72,16 @@ proc bindkey*(chord, command: string) = api.bindkey(chord, command)
   ## Bind a chord ("C-c d", "M-x") to a command name.
 proc unbindkey*(chord: string) = api.unbindkey(chord)
   ## Remove a binding, including a built-in one.
-proc defcommand*(name, label: string; fn: proc() {.nimcall.}) =
-  ## Register a palette command that runs `fn` (a proc with no arguments).
-  api.defcommand(name, label, register(fn))
-macro defcommand*(name, label: string; procName: static[string]): untyped =
-  ## The interpreted config's spelling: the proc named by a string.
-  newCall(bindSym("defcommand", brOpen), name, label, ident(procName))
+proc registerConfigCommand*(name, label: string; fn: proc() {.nimcall.}; doc = "") =
+  ## Register a palette command that runs `fn`, with its documentation.
+  api.defcommand(name, label, doc, register(fn))
+macro defcommand*(name, label: string; fn: typed): untyped =
+  ## Register a palette command that runs `fn` (a proc with no arguments); the
+  ## `##` comment at the top of `fn` is its help (M-x, C-h on it). `fn` may
+  ## also be the proc's name as a string, the interpreted config's spelling.
+  if fn.kind in {nnkStrLit .. nnkTripleStrLit}:
+    return newCall(ident("defcommand"), name, label, ident(fn.strVal))
+  newCall(bindSym("registerConfigCommand"), name, label, fn, newLit(docOf(fn)))
 proc addHook*(event: string; fn: proc() {.nimcall.}) =
   ## Run `fn` at an editor event ("startup", "after-babel", ...). "startup"
   ## fires once per launch, so a reload does not run it again.

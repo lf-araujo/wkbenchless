@@ -60,7 +60,9 @@ sessions or terminals*.
   (green), ~{--deletions--}~ (red), ={~~old~>new~~}=, ~{>>comments<<}~ (grey),
   and ~{==highlights==}~ (yellow). Resolve with ~M-x criticmarkup-accept-all~ /
   ~-reject-all~ (~C-c j~ / ~C-c l~). Pairs with the ~org-tracked-docx~ round-trip.
-- *Command palette*: ~M-x~ (or ~C-p~); ~C-x C-r~ opens a recent file.
+- *Command palette*: ~M-x~ (or ~C-p~); ~C-h~ (or ~F1~) on a command opens its
+  documentation in a read-only ~*Help*~ buffer (~q~ closes it). ~C-x C-r~ opens a
+  recent file.
 
 Src-edit (~C-c e~) zooms a block into an isolated code file with LSP, alongside
 the objects/environment and help panes — then splices it back into the org

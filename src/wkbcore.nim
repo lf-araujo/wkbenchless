@@ -14,6 +14,8 @@ import wkblsp                    # pure std/json LSP client -- portable, no GTK
 import wkbref                    # reference context: prose/notes/paper by citekey
 import wkbbabel/blocks           # #+PROPERTY header-args, dedent (wkb-babel's library half)
 import wkbproc                   # runCmd: a missing tool is exit 127, never a crash
+import wkbdoc                    # defcommand: a command and its ## doc comment
+export wkbdoc.defcommand
 import std/[tables, strutils, os, osproc, algorithm, times, sets, sequtils,
            json]
 import checksums/sha1         # std/sha1 is deprecated (moves out of stdlib)
@@ -166,6 +168,8 @@ type
   Command* = object
     label*: string
     run*: proc(app: var App)
+    doc*: string             ## its documentation (the run proc's ## comment)
+    source*: string          ## "core", a package's name, or "config"
   Hook* = proc(app: var App)
   EditMode* = enum emNone, emBlock, emSession
   PaletteMode* = enum pmCommands, pmBuffers, pmFiles, pmThemes, pmOrg, pmRecent,
@@ -229,8 +233,14 @@ var
                                            ## math images (higher = larger/crisper)
 
 # -- registry (the config surface) -----------------------------------------
-proc defcommand*(name, label: string; run: proc(app: var App)) =
-  gCommands[name] = Command(label: label, run: run)
+var gCommandSource* = "core"
+  ## Who is registering commands right now: the extensions loader sets a
+  ## package's name around its `extend`, the config loader "config".
+
+proc registerCommand*(name, label: string; run: proc(app: var App); doc = "") =
+  ## Register a palette command. Code uses `defcommand`, which passes the run
+  ## proc's ## comment as `doc`; this is for commands made from values.
+  gCommands[name] = Command(label: label, run: run, doc: doc, source: gCommandSource)
 proc bindkey*(chord, name: string) = gKeymap[chord] = name
 proc openPalette*(app: var App; mode: PaletteMode)   # defined below; fwd for openExportPalette
 proc loadHistory*(app: var App)               # fwd: document history, below
@@ -271,7 +281,11 @@ proc openPicker*(app: var App; id: string) =
 proc registerExport*(id, label, cmd: string) =
   ## Add a target to the Export button's palette ("Export…" opens it).
   gExportTargets.add (id, label, cmd)
-proc openExportPalette*(app: var App) = openPalette(app, pmExport)
+proc openExportPalette*(app: var App) =
+  ## Export this buffer: pick a target (Word, HTML, PDF, ...) from a menu.
+  ## The targets come from the editor and its packages; each runs the
+  ## converter it names on the saved file.
+  openPalette(app, pmExport)
 proc setReadingMargin*(ext: string; px: int) =
   ## Side margin (px) for files with this extension (no dot), e.g. "org", "rmd".
   gReadingMargins[ext.toLowerAscii] = px
@@ -1086,6 +1100,8 @@ proc cleanOverstrike(s: string): string =
     else: result.add s[i]; inc i
 
 proc refreshObjects*(app: var App) =
+  ## Fill the Objects pane with the objects of the current language's
+  ## session (by default R's `default` session): names, classes, sizes.
   let lang = (if app.curLang.len > 0: app.curLang else: "r").toLowerAscii
   if not gObjectsQuery.hasKey(lang):
     app.objects.setText("(no objects query for " & lang & ")"); return
@@ -1100,6 +1116,8 @@ proc refreshObjects*(app: var App) =
                       (if strutils.strip(outp).len > 0: outp else: "(none)"))
 
 proc showHelp*(app: var App) =
+  ## Look up the word at the cursor in the session's own help (R's `?`,
+  ## Python's `help()`, ...) and show it in the Help pane.
   let w = wordAtCursor(app)
   if w.len == 0: app.msg = "no word at cursor"; return
   let lang = (if app.curLang.len > 0: app.curLang else: "r").toLowerAscii
@@ -1138,6 +1156,7 @@ proc ghostAccept*(app: var App) =
   app.msg = "completion accepted"
 
 proc ghostDismiss*(app: var App) =
+  ## Hide the grey inline completion (ghost text) without inserting it.
   app.ed.ghostText = ""
 
 # -- built-in commands -----------------------------------------------------
@@ -1246,6 +1265,8 @@ proc runLine*(app: var App) =
     app.ed.gotoLine(last + 2, 0)      # only blanks left: just step down one
 
 proc saveCmd*(app: var App) =
+  ## Save the buffer to its file. A buffer with no file asks for a path
+  ## (as save-as does).
   if app.filePath.len > 0:
     app.ed.saveToFile(app.filePath); app.ed.markSaved()
     app.syncActive()                       # write the cleared dirty flag back into the
@@ -1259,8 +1280,8 @@ proc saveCmd*(app: var App) =
   else: app.msg = "no file (pass a path on the command line)"
 
 proc quitCmd*(app: var App) =
-  ## Guard unsaved work: warn (naming the dirty buffers) and require a second
-  ## quit to discard, mirroring `killBuffer`'s confirm pattern.
+  ## Quit the editor. With unsaved buffers it names them and asks you to
+  ## quit again to discard them.
   app.syncActive()
   if not app.pendingQuit:
     var dirty: seq[string]
@@ -1273,10 +1294,13 @@ proc quitCmd*(app: var App) =
   app.running = false
 
 proc zoomIn*(app: var App) =
+  ## Make the editor font one point larger (up to 48).
   app.fontSize = min(48, app.fontSize + 1); app.msg = "font " & $app.fontSize
 proc zoomOut*(app: var App) =
+  ## Make the editor font one point smaller (down to 8).
   app.fontSize = max(8, app.fontSize - 1); app.msg = "font " & $app.fontSize
 proc zoomReset*(app: var App) =
+  ## Set the editor font back to its default size.
   app.fontSize = 15; app.msg = "font " & $app.fontSize
 
 proc openPalette(app: var App; mode: PaletteMode) =
@@ -1290,7 +1314,10 @@ proc openPalette(app: var App; mode: PaletteMode) =
     for i, e in entries:
       if e.id == gLastCommand: app.paletteSel = i; break
 
-proc paletteCmd*(app: var App) = openPalette(app, pmCommands)
+proc paletteCmd*(app: var App) =
+  ## Open the command palette (M-x): type to filter the commands, Enter
+  ## runs the highlighted one, C-h shows its help.
+  openPalette(app, pmCommands)
 
 proc saveBufferAs*(app: var App; path: string) =
   ## Save the buffer to PATH (becoming the buffer's file), for `save-as`.
@@ -1311,25 +1338,33 @@ proc saveAsCmd*(app: var App) =
   app.paletteQuery = if app.filePath.len > 0: extractFilename(app.filePath) else: ""
 
 proc orgNavCmd*(app: var App) =
+  ## Jump within this org file: a palette of its headings, named src
+  ## blocks and figure/table captions, filtered as you type.
   if app.editMode != emNone: app.msg = "exit src-edit first (C-c e)"; return
   openPalette(app, pmOrg)
 
 proc openRecentCmd*(app: var App) =
+  ## Open a file you had open recently: a palette of the last 30.
   if app.editMode != emNone: app.msg = "exit src-edit first (C-c e)"; return
   if loadRecentFiles().len == 0: app.msg = "no recent files"; return
   openPalette(app, pmRecent)
 
 proc themeCmd*(app: var App) =
+  ## Pick a colour theme from a palette (base16 and sixteen themes); it is
+  ## remembered across restarts.
   if gThemes.len == 0: app.msg = "no themes registered (see wkbconfig)"; return
   openPalette(app, pmThemes)
   app.paletteSel = app.themeIdx        # reopen on the currently-active theme
 
 proc listBuffers*(app: var App) =
+  ## Switch to another open buffer, picked from a palette.
   if app.editMode != emNone: app.msg = "exit src-edit first (C-c e)"; return
   app.syncActive()                       # reflect the live active buffer
   openPalette(app, pmBuffers)
 
 proc openFileCmd*(app: var App) =
+  ## Open a file, browsing from the current file's folder: type to filter,
+  ## Enter on a folder goes into it, Backspace on an empty filter goes up.
   if app.editMode != emNone: app.msg = "exit src-edit first (C-c e)"; return
   app.paletteDir = if app.filePath.len > 0: parentDir(app.filePath) else: getCurrentDir()
   openPalette(app, pmFiles)
@@ -1603,6 +1638,9 @@ proc browseSearchHistory*(app: var App; up: bool) =
     app.searchReplace = txt
 
 proc openFind*(app: var App) =
+  ## Find in the buffer: opens the find bar at the bottom. Enter goes to
+  ## the next match, Shift-Enter the previous; the toggles at its left set
+  ## case, regex and whole-word matching.
   if app.editMode != emNone: app.msg = "exit src-edit first (C-c e)"; return
   app.searchActive = true
   app.searchMode = smFind
@@ -1615,6 +1653,8 @@ proc openFind*(app: var App) =
   app.ed.clearMarkers()
 
 proc openReplace*(app: var App) =
+  ## Find and replace in the buffer: the find bar with a replace field.
+  ## Replace changes the current match; Replace All every match (one undo).
   openFind(app)
   app.searchMode = smReplace
 
@@ -1726,6 +1766,7 @@ proc blockStartLineAtCursor(app: App): int =
   -1
 
 proc toggleFold*(app: var App) =
+  ## Fold or unfold the src block (org) or chunk (Rmd) at the cursor.
   if app.ed.lang notin {langOrg, langMarkdown}:
     app.msg = "folding is for org / Rmd files"; return
   let line = blockStartLineAtCursor(app)
@@ -1734,12 +1775,18 @@ proc toggleFold*(app: var App) =
   app.ed.toggleFold(off)
   app.msg = if app.ed.isFolded(off): "folded" else: "unfolded"
 
-proc scrollRight*(app: var App) = app.ed.hScroll = min(app.ed.hScroll + 8, 400)
-proc scrollLeft*(app: var App) = app.ed.hScroll = max(app.ed.hScroll - 8, 0)
+proc scrollRight*(app: var App) =
+  ## Scroll the view right, for lines wider than the window (tables).
+  app.ed.hScroll = min(app.ed.hScroll + 8, 400)
+proc scrollLeft*(app: var App) =
+  ## Scroll the view left.
+  app.ed.hScroll = max(app.ed.hScroll - 8, 0)
 
 proc foldAllSrc*(app: var App) =
+  ## Fold every src block (org) or chunk (Rmd) in the buffer to its header line.
   if app.ed.lang in {langOrg, langMarkdown}: app.ed.foldAllBlocks(); app.msg = "all blocks folded"
 proc unfoldAllSrc*(app: var App) =
+  ## Unfold every folded block in the buffer.
   if app.ed.lang in {langOrg, langMarkdown}: app.ed.unfoldAll(); app.msg = "all blocks unfolded"
 
 proc linkAtCursor*(app: App): string =
@@ -2001,8 +2048,14 @@ proc jumpLandmark*(app: var App; forward: bool) =
         app.ed.gotoLine(m.line + 1, 0); app.msg = "previous " & m.label; return
   app.msg = if forward: "no next section / block / comment" else: "no previous section / block / comment"
 
-proc nextLandmark*(app: var App) = jumpLandmark(app, forward = true)
-proc prevLandmark*(app: var App) = jumpLandmark(app, forward = false)
+proc nextLandmark*(app: var App) =
+  ## Go to the next landmark after the cursor: a heading, a src block or
+  ## a CriticMarkup comment (org and Rmd).
+  jumpLandmark(app, forward = true)
+proc prevLandmark*(app: var App) =
+  ## Go to the previous landmark before the cursor: a heading, a src block
+  ## or a CriticMarkup comment (org and Rmd).
+  jumpLandmark(app, forward = false)
 
 proc nextChunk*(app: var App) =
   ## Jump to the next src block / Rmd chunk after the cursor.
@@ -2041,6 +2094,9 @@ proc toggleInlineImages*(app: var App) =
   app.msg = "inline images " & (if on: "on" else: "off")
 
 proc criticAcceptAll*(app: var App) =
+  ## Accept every tracked change in the buffer: insertions stay,
+  ## deletions go, substitutions take the new text. Comments are kept (mark
+  ## them done and clean them separately). One C-z undoes it.
   if app.ed.lang != langOrg: app.msg = "CriticMarkup is for org files"; return
   # replaceTextUndoable, not setText: setText clears the undo stack, so the
   # acceptance could not be undone with C-z. Comments survive -- they are the
@@ -2050,6 +2106,9 @@ proc criticAcceptAll*(app: var App) =
   app.msg = "accepted all tracked changes (comments kept)"
 
 proc criticRejectAll*(app: var App) =
+  ## Reject every tracked change in the buffer: insertions go, deletions
+  ## stay, substitutions keep the old text. Comments are kept. One C-z
+  ## undoes it.
   if app.ed.lang != langOrg: app.msg = "CriticMarkup is for org files"; return
   app.ed.replaceTextUndoable(
     applyCriticMarkup(app.ed.fullText(), accept = false, keepComments = true))
@@ -2094,8 +2153,12 @@ proc criticResolveOne(app: var App; accept: bool) =
     ft[0 ..< s] & applyCriticMarkup(piece, accept) & ft[e ..< ft.len])
   app.msg = (if accept: "accepted change" else: "rejected change")
 
-proc criticAcceptOne*(app: var App) = criticResolveOne(app, true)
-proc criticRejectOne*(app: var App) = criticResolveOne(app, false)
+proc criticAcceptOne*(app: var App) =
+  ## Accept the tracked change ({++ ++}, {-- --}, {~~ ~> ~~}) at the cursor.
+  criticResolveOne(app, true)
+proc criticRejectOne*(app: var App) =
+  ## Reject the tracked change ({++ ++}, {-- --}, {~~ ~> ~~}) at the cursor.
+  criticResolveOne(app, false)
 
 proc criticMarkDone*(app: var App) =
   ## Mark the comment at/after the cursor `[DONE]` (org-tracked-docx convention).
@@ -2141,6 +2204,7 @@ proc criticCleanDone*(app: var App) =
   app.msg = "cleaned " & $n & " DONE comment" & (if n == 1: "" else: "s")
 
 proc nextComment*(app: var App) =
+  ## Go to the next line with a CriticMarkup comment ({>> <<}).
   let n = app.ed.getLineCount()
   var i = app.ed.currentLine + 1
   while i < n:
@@ -2149,6 +2213,7 @@ proc nextComment*(app: var App) =
   app.msg = "no next comment"
 
 proc prevComment*(app: var App) =
+  ## Go to the previous line with a CriticMarkup comment ({>> <<}).
   var i = app.ed.currentLine - 1
   while i >= 0:
     if "{>>" in app.ed.getLineText(i): (app.ed.gotoLine(i + 1, 0); app.msg = "previous comment"; return)
@@ -2497,7 +2562,9 @@ proc takeSnapshot*(app: var App) =
   app.lastSnapAt = now
 
 proc historyCmd*(app: var App) =
-  ## M-x history: browse this file's time-versioned snapshots.
+  ## Browse this file's history: snapshots taken as you pause and save,
+  ## newest first. Enter shows a snapshot against the buffer in the diff
+  ## pane; Enter again on it restores it (C-z brings the present back).
   if app.snaps.len == 0:
     app.msg = "history: no snapshots yet -- they accrue as you pause and save"; return
   app.histPreview = -1
@@ -2573,7 +2640,62 @@ proc killBufferAt*(app: var App; idx: int) =
   elif idx < app.curBuf: dec app.curBuf
   app.msg = "killed " & killed
 
-proc killBuffer*(app: var App) = killBufferAt(app, app.curBuf)
+proc killBuffer*(app: var App) =
+  ## Close the current buffer. With unsaved changes it asks first: run it
+  ## again to discard them, or save.
+  killBufferAt(app, app.curBuf)
+
+# -- *Help*: a command's documentation ----------------------------------------
+const HelpBufferName* = "Help"           ## shown as the read-only *Help* buffer
+var gHelpReturnTo = ""                   ## the buffer *Help* was opened from
+
+proc keysFor*(name: string): seq[string] =
+  ## The chords bound to command `name`, shortest first.
+  for chord, cmd in gKeymap:
+    if cmd == name: result.add chord
+  result.sort(proc (a, b: string): int = cmp((a.len, a), (b.len, b)))
+
+proc orgDoc(doc: string): string =
+  ## A ## doc comment as org text: `code` becomes ~code~.
+  var inCode = false
+  for c in doc:
+    if c == '`': result.add '~'; inCode = not inCode
+    else: result.add c
+
+proc commandHelpText*(name: string): string =
+  ## The *Help* text for command `name`: label, keys, where it comes from,
+  ## the matching control-socket verb, and its documentation.
+  if name notin gCommands: return "#+title: " & name & "\n\nNo command named " & name & ".\n"
+  let c = gCommands[name]
+  result = "#+title: " & name & "\n\n" & c.label & "\n\n"
+  let keys = keysFor(name)
+  result.add "- Keys :: " & (if keys.len > 0: keys.mapIt("~" & it & "~").join(", ")
+                             else: "none (M-x " & name & ")") & "\n"
+  result.add "- From :: " & (if c.source.len > 0: c.source else: "core") & "\n"
+  if name in gCtlVerbs: result.add "- Control socket :: ~wkbenchless ctl " & name & "~\n"
+  result.add "\n* Documentation\n"
+  result.add (if c.doc.len > 0: orgDoc(c.doc) else: "(not documented)") & "\n"
+
+proc describeCommand*(app: var App; name: string) =
+  ## Open the read-only *Help* buffer on command `name`; q closes it.
+  let fromBuf = if app.curBuf >= 0 and app.curBuf < app.buffers.len and
+                   app.filePath != "*" & HelpBufferName & "*": app.filePath else: gHelpReturnTo
+  showInfoBuffer(app, HelpBufferName, commandHelpText(name))
+  gHelpReturnTo = fromBuf
+  app.ed.readOnly = high(int) - 1          # every position protected
+  app.ed.gotoPos(0)
+  app.msg = "help: " & name & "  (q closes)"
+
+proc isHelpBuffer*(app: App): bool = app.filePath == "*" & HelpBufferName & "*"
+
+proc closeHelp*(app: var App) =
+  ## Close *Help* and go back to the buffer it was opened from.
+  if not app.isHelpBuffer: return
+  let back = gHelpReturnTo
+  if app.buffers.len <= 1: return
+  killBufferAt(app, app.curBuf)
+  for i, b in app.buffers:
+    if b.filePath == back: switchToBuffer(app, i); break
 
 proc revertBuffer*(app: var App) =
   ## Revert the current buffer to its file on disk, discarding unsaved edits.
@@ -2807,8 +2929,14 @@ proc srcEditExit*(app: var App) =
   app.msg = "src-edit: spliced back"
 
 proc srcEditBlock*(app: var App) =
+  ## Edit the src block at the cursor on its own, with its language's
+  ## session and the Objects and Help panes beside it (org-edit-special).
+  ## Run it again to go back to the org file.
   if app.editMode != emNone: srcEditExit(app) else: srcEditEnter(app, false)
 proc srcEditSession*(app: var App) =
+  ## Edit all the blocks of this block's session together, as one script
+  ## (tangled); the changes go back into their blocks when you leave.
+  ## Run it again to go back to the org file.
   if app.editMode != emNone: srcEditExit(app) else: srcEditEnter(app, true)
 
 proc terminalTabKey*(i: int): string = "·term:" & $i   # tab key for terminal index i
@@ -2950,6 +3078,8 @@ proc switchSession*(app: var App) =
   selectTab(app, keys[(i + 1) mod keys.len])
 
 proc focusNext*(app: var App) =
+  ## Move the keyboard focus to the next pane: editor, session panel,
+  ## Objects, Help.
   const order = ["editor", "session", "objects", "help"]
   var i = 0
   for k, name in order:
@@ -3438,10 +3568,10 @@ proc resolveBuildDir(): string =
   return getAppDir()
 
 proc recompileConfig*(app: var App) =
-  ## Hot-reload the config the honest way for compiled Nim (the xmonad model):
-  ## rebuild the binary -- which recompiles wkbconfig.nim with it -- and, on
-  ## success, re-exec ourselves, handing off the current file and cursor line.
-  ## A compile error is shown in the session pane and nothing is replaced.
+  ## Rebuild the editor (with its packages and config) and restart into
+  ## the new build, keeping the open file, the cursor, the sessions and the
+  ## terminals. A compile error is shown in the panel and nothing changes.
+  # (The xmonad model: rebuild the binary, re-exec ourselves on success.)
   when not defined(posix):
     app.msg = "rebuild: only implemented on POSIX so far"
     return
@@ -3546,7 +3676,8 @@ proc seedConfig*(): bool =
     false
 
 proc editConfig*(app: var App) =
-  ## Open the config, seeding it on first use.
+  ## Open your config file (~/.config/wkbenchless/config.nim), creating it
+  ## from the template on first use. reload-config applies it.
   if app.editMode != emNone: app.msg = "exit src-edit first (C-c e)"; return
   discard migrateConfigNims()
   let p = userConfigFile()
@@ -3622,9 +3753,11 @@ proc openTerminal*(app: var App; cmd: string; kind = tkShell; host = "";
   app.msg = "terminal: " & label
 
 proc showPanel*(app: var App) =
+  ## Show the bottom panel (sessions and terminals) and focus it.
   app.sessionHidden = false; app.focus = "session"; app.msg = "panel shown"
 
 proc togglePanel*(app: var App) =
+  ## Show or hide the bottom panel (sessions and terminals).
   app.sessionHidden = not app.sessionHidden
   if not app.sessionHidden: app.focus = "session"
   app.msg = "panel " & (if app.sessionHidden: "hidden" else: "shown")
@@ -3761,6 +3894,7 @@ proc vimHandle*(app: var App; e: Event): bool =
   else: return false
 
 proc toggleVim*(app: var App) =
+  ## Turn vim-style modal editing on or off (it starts in Normal mode).
   app.vimEnabled = not app.vimEnabled
   app.vimMode = vmNormal
   app.vimPending = ""
@@ -3801,18 +3935,32 @@ proc registerBuiltins*() =
   defcommand("cite-history", "References: what we wrote about this citation, over time", citeHistory)
   defcommand("run-line", "Run current line in R (default session), skip to next", runLine)
   defcommand("toggle-line-numbers", "Show/hide line numbers", proc(a: var App) =
+    ## Show or hide line numbers in the current buffer.
     a.ed.showLineNumbers = not a.ed.showLineNumbers
     a.msg = (if a.ed.showLineNumbers: "line numbers on" else: "line numbers off"))
-  defcommand("comment-toggle", "Comment: toggle line", proc(app: var App) = app.ed.toggleComment())
-  defcommand("undo", "Undo", proc(app: var App) = app.ed.undo())
-  defcommand("redo", "Redo", proc(app: var App) = app.ed.redo())
+  defcommand("comment-toggle", "Comment: toggle line", proc(app: var App) =
+    ## Comment out the current line (or the selected lines) in the
+    ## language's comment syntax, or uncomment them if they already are.
+    app.ed.toggleComment())
+  defcommand("undo", "Undo", proc(app: var App) =
+    ## Undo the last edit. Undo history is kept across sessions, per file.
+    app.ed.undo())
+  defcommand("redo", "Redo", proc(app: var App) =
+    ## Redo the edit undo took back.
+    app.ed.redo())
   defcommand("palette", "Command palette", paletteCmd)
   defcommand("theme", "Theme: pick a base16 / sixteen color theme", themeCmd)
   defcommand("list-buffers", "List / switch buffers", listBuffers)
   defcommand("open-file", "Open file (browse)", openFileCmd)
   defcommand("remote-login",
     "Remote: log in to a host (creates the ssh ControlMaster; its sessions reattach)",
-    proc(app: var App) = remoteLoginCmd(app, ""))
+    proc(app: var App) =
+      ## Log in to a remote host (asked for): opens a terminal tab running ssh,
+      ## where you type the password or 2FA code. The login is shared, so the
+      ## host's remote sessions (blocks with :dir /ssh:host:) connect through
+      ## it without asking again, and reconnect by themselves after it drops
+      ## and you log in again.
+      remoteLoginCmd(app, ""))
   defcommand("find", "Find in buffer", openFind)
   defcommand("replace", "Find & replace in buffer", openReplace)
   defcommand("org-nav", "Org: navigate headings / named blocks / captions", orgNavCmd)
@@ -3847,7 +3995,10 @@ proc registerBuiltins*() =
   defcommand("close-diff", "Diff: close the diff view", closeDiff)
   defcommand("toggle-vim", "Toggle vim (modal) editing", toggleVim)
   defcommand("terminal", "Open a bash terminal in the bottom panel",
-             proc(app: var App) = openTerminal(app, "bash --norc"))
+             proc(app: var App) =
+               ## Open a bash terminal in a new bottom-panel tab, in the
+               ## current file's folder.
+               openTerminal(app, "bash --norc"))
   defcommand("show-panel", "Show the bottom panel", showPanel)
   defcommand("toggle-panel", "Show/hide the bottom panel", togglePanel)
   defcommand("rebuild", "Rebuild the app & restart", recompileConfig)

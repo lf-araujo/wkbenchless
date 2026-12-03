@@ -76,7 +76,10 @@ proc bindHostApi(i: Interpreter) =
     let procName = getString(a, 2)
     gProcRefs.add procName
     whenLoaded(proc(x: var App) =
-      defcommand(name, label, proc(z: var App) = callConfigProc(z, procName)))
+      let saved = gCommandSource
+      gCommandSource = "config"
+      registerCommand(name, label, proc(z: var App) = callConfigProc(z, procName))
+      gCommandSource = saved)
   host("addHook"):
     let event = getString(a, 0); let procName = getString(a, 1)
     gProcRefs.add procName
