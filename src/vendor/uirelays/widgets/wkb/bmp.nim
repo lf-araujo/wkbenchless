@@ -37,7 +37,8 @@ proc toLoadableBmp(src: string): string =
   if not fileExists(src): return ""
   if src.toLowerAscii.endsWith(".bmp"): return src
   var key = src
-  try: key.add ":" & $getFileSize(src) except CatchableError: discard
+  try: key.add ":" & $getFileSize(src) & ":" & $getLastModificationTime(src).toUnixFloat
+  except CatchableError: discard      # (size and time: a redrawn figure of the same size)
   let cacheDir = getCacheDir() / "wkbenchless" / "imgcache"
   let outp = cacheDir / (toHex(hash(key).uint64) & ".bmp")
   if fileExists(outp): return outp
