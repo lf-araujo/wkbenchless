@@ -15,7 +15,10 @@
 import std/[os, strutils, parseopt, json, dynlib]
 import compiler/[options, commands, modulegraphs, idents, main,
                  pathutils, msgs, cmdlinehelper, lineinfos]
-from compiler/ast2nif import registerNifAstTags
+when (NimMajor, NimMinor) >= (2, 4):
+  # Nim 2.4's compiler keeps its AST tags in a NIF table that must be filled
+  # before it compiles anything; 2.2's compiler has no ast2nif module.
+  from compiler/ast2nif import registerNifAstTags
 import wkbstdlib
 
 type
@@ -67,17 +70,20 @@ proc tccRuntimeDir(libDir: string): string =
     if fileExists(d / "libtcc1.a"): return d
   libDir
 
+proc sym[T](h: LibHandle; v: var T; name: string): bool =
+  ## (top level, not nested in bindTcc: Nim 2.2 cannot bind a nested generic's
+  ## captured `h`)
+  v = cast[T](h.symAddr(name))
+  v != nil
+
 proc bindTcc(h: LibHandle): bool =
   ## Resolve every libtcc entry point used here; false if any is missing.
-  proc sym[T](v: var T; name: string): bool =
-    v = cast[T](h.symAddr(name))
-    v != nil
-  sym(tccNew, "tcc_new") and sym(tccDelete, "tcc_delete") and
-    sym(tccSetOptions, "tcc_set_options") and
-    sym(tccAddIncludePath, "tcc_add_include_path") and
-    sym(tccAddFile, "tcc_add_file") and sym(tccSetOutputType, "tcc_set_output_type") and
-    sym(tccAddLibrary, "tcc_add_library") and sym(tccSetLibPath, "tcc_set_lib_path") and
-    sym(tccOutputFile, "tcc_output_file") and sym(tccSetErrorFunc, "tcc_set_error_func")
+  h.sym(tccNew, "tcc_new") and h.sym(tccDelete, "tcc_delete") and
+    h.sym(tccSetOptions, "tcc_set_options") and
+    h.sym(tccAddIncludePath, "tcc_add_include_path") and
+    h.sym(tccAddFile, "tcc_add_file") and h.sym(tccSetOutputType, "tcc_set_output_type") and
+    h.sym(tccAddLibrary, "tcc_add_library") and h.sym(tccSetLibPath, "tcc_set_lib_path") and
+    h.sym(tccOutputFile, "tcc_output_file") and h.sym(tccSetErrorFunc, "tcc_set_error_func")
 
 proc tryTcc(path: string): bool =
   ## Load libtcc from `path` (a bare name: the system loader's search).
@@ -195,7 +201,7 @@ proc runConfigBuild*(params: seq[string]): int =
   ## `wkbenchless config-build <project.nim> <target> <nimcache> [path...]`:
   ## the process boundary. Exit 0 with the library written; 1 with the
   ## program's first error; toolFailureExit when libtcc failed.
-  registerNifAstTags()
+  when declared(registerNifAstTags): registerNifAstTags()
   if params.len < 3:
     stderr.writeLine "usage: config-build <project.nim> <target> <nimcache> [path...]"
     return 2
