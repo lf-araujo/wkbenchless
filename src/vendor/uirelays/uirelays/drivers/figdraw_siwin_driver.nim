@@ -4,7 +4,7 @@
 when defined(macosx):
   {.passC: "-Wno-incompatible-function-pointer-types".}
 
-import std/[deques, hashes, math, monotimes, os, tables, times, unicode]
+import std/[deques, hashes, math, monotimes, options, os, tables, times, unicode]
 
 import pixie
 import pixie/fonts
@@ -28,6 +28,7 @@ when defined(linux):
   import std/importutils
   import siwin/platforms/wayland/window as siwinWayland
   import siwin/platforms/wayland/libdecor as siwinLibdecor
+  import siwin/platforms/wayland/[protocol, libwayland, siwinGlobals]
 
 type
   DrawState = object
@@ -103,6 +104,17 @@ var
   frameStarted = false
   presentationPending = false
   pixelUploadSlots: seq[PixelUploadSlot]
+  roundCorners = false        ## frameless: draw the window with rounded corners
+  shadowOn = false            ## the window has a margin for its drop shadow
+  margin = 0                  ## that margin now (0 maximized, tiled, fullscreen)
+  tiled = false               ## the compositor tiles (snaps) the window
+  onEdge = false              ## the pointer is on a resize edge (cursor ours)
+  appCursor = curDefault      ## the cursor the app last asked for
+
+const WindowCornerRadius = 12.0'f32   ## libadwaita's window radius, in px
+const ShadowSize = 28       ## px around a frameless window for its shadow
+const ShadowGrab = 10       ## of that, next to the window: grabs to resize
+const ShadowBlur = 14.0'f32
 
 proc toFigColor(c: screen.Color): chroma.Color =
   rgba(c.r, c.g, c.b, c.a).color
@@ -366,6 +378,32 @@ proc renderQueuedOps() =
   let ctx: BackendContext = renderer.ctx
   ctx.saveTransform()
   ctx.scale(ctx.pixelScale)
+  # A frameless window draws its own rounded corners, like a GTK 4 window: the
+  # whole frame is masked to a rounded rect, the transparent clear shows
+  # through outside it. Square when maximized or fullscreen.
+  let rounded = roundCorners and not appWindow.maximized and
+                not appWindow.fullscreen and not tiled
+  let m = margin.float32
+  let cw = scaled(frameSize.x - 2 * m)
+  let ch = scaled(frameSize.y - 2 * m)
+  let r = scaled(WindowCornerRadius)
+  if m > 0:
+    # the drop shadow: a soft dark blur under the window, a little lower
+    ctx.translate(vec2(scaled(m), scaled(m)))
+    let blur = scaled(ShadowBlur)
+    let pad = round(1.5'f32 * blur)
+    let box = rect(0.0'f32, scaled(2.0'f32), cw, ch)
+    ctx.drawRoundedRectSdf(
+      rect = rect(box.x - pad, box.y - pad, box.w + 2 * pad, box.h + 2 * pad),
+      color = rgba(0, 0, 0, 80).color,
+      radii = [r, r, r, r],
+      mode = SdfMode.sdfModeDropShadow,
+      factor = blur,
+      spread = 0.0'f32,
+      shapeSize = box.wh,
+    )
+  if rounded:
+    ctx.beginRectMask(rect(0.0'f32, 0.0'f32, cw, ch), [r, r, r, r])
   # A mask per op made every frame thousands of stencil passes (nearly every
   # op is clipped to its pane): open one only where the clip changes.
   var open = DrawState()
@@ -404,6 +442,7 @@ proc renderQueuedOps() =
       replayPixels(ctx, op, pixelIndex)
       inc pixelIndex
   if open.clipActive: ctx.popMask()
+  if rounded: ctx.popRectMask()
   ctx.restoreTransform()
   ctx.endFrame()
   renderer.endFrame()
@@ -427,6 +466,153 @@ proc deferDecorationClose(window: siwin.Window) =
           proc(frame: LibdecorFrame; userData: pointer) {.cdecl.} =
             decorationCloseRequested = true
 
+proc edgeAt(x, y: int): tuple[hit, outside: bool; edge: ResizeEdge] =
+  ## Whether a pointer at surface position (x, y) is on a frameless window's
+  ## resize edge -- the shadow margin's grab band, or the `FramelessResizeBorder`
+  ## px just inside the window -- and the edge it resizes from. `outside`: on
+  ## the margin, so the driver handles a press there (inside, the app does;
+  ## same geometry as its own test). The rest of the shadow lets clicks
+  ## through (the input region).
+  result = (false, false, reBottomRight)
+  if appWindow.isNil or not roundCorners or appWindow.maximized or
+     appWindow.fullscreen: return
+  let size = appWindow.logicalSize()
+  let w = size.x.round().int - 2 * margin   # the window, without its shadow
+  let h = size.y.round().int - 2 * margin
+  let xi = x - margin
+  let yi = y - margin
+  const b = FramelessResizeBorder
+  const c = 3 * b                           # corners: generous squares
+  let left = xi < b
+  let right = xi >= w - b
+  let top = yi < b
+  let bottom = yi >= h - b
+  if not (left or right or top or bottom): return
+  let nearL = xi < c
+  let nearR = xi >= w - c
+  let nearT = yi < c
+  let nearB = yi >= h - c
+  let edge =
+    if nearT and nearL: reTopLeft
+    elif nearT and nearR: reTopRight
+    elif nearB and nearL: reBottomLeft
+    elif nearB and nearR: reBottomRight
+    elif top: reTop
+    elif bottom: reBottom
+    elif left: reLeft
+    else: reRight
+  result = (true, xi < 0 or yi < 0 or xi >= w or yi >= h, edge)
+
+proc edgeCursor(e: ResizeEdge): BuiltinCursor =
+  case e
+  of reLeft, reRight: BuiltinCursor.sizeHorizontal
+  of reTop, reBottom: BuiltinCursor.sizeVertical
+  of reTopLeft: BuiltinCursor.sizeTopLeft
+  of reTopRight: BuiltinCursor.sizeTopRight
+  of reBottomLeft: BuiltinCursor.sizeBottomLeft
+  of reBottomRight: BuiltinCursor.sizeBottomRight
+
+when defined(linux):
+  var shapeDevice: Wp_cursor_shape_device_v1   ## ours (siwin keeps its own private)
+  var shapeShown: tuple[serial: uint32; shape: `Wp_cursor_shape_device_v1 / Shape`]
+
+proc showCursor(b: BuiltinCursor) =
+  ## Put cursor `b` on the window. siwin's Wayland `cursor=` is a stub (it
+  ## only ever sets the default shape, on pointer enter): there, ask the
+  ## compositor for the shape ourselves (cursor-shape-v1), against the
+  ## pointer's enter serial, and only when it changes.
+  appWindow.cursor = Cursor(kind: siwin.CursorKind.builtin, builtin: b)
+  when defined(linux):
+    if not (appWindow of WindowWayland): return
+    privateAccess WindowWayland
+    let wl = WindowWayland(appWindow)
+    let g = wl.globals
+    if g == nil or g.cursorShapeManager == nil or g.seat_pointer == nil: return
+    if shapeDevice == nil:
+      shapeDevice = g.cursorShapeManager.get_pointer(g.seat_pointer)
+    type S = `Wp_cursor_shape_device_v1 / Shape`
+    let shape = case b
+      of BuiltinCursor.text: S.text
+      of BuiltinCursor.wait, BuiltinCursor.arrowWait: S.wait
+      of BuiltinCursor.cross: S.crosshair
+      of BuiltinCursor.pointingHand: S.pointer
+      of BuiltinCursor.grab: S.grab
+      of BuiltinCursor.sizeAll: S.all_resize
+      of BuiltinCursor.sizeHorizontal: S.ew_resize
+      of BuiltinCursor.sizeVertical: S.ns_resize
+      of BuiltinCursor.sizeTopLeft: S.nw_resize
+      of BuiltinCursor.sizeTopRight: S.ne_resize
+      of BuiltinCursor.sizeBottomLeft: S.sw_resize
+      of BuiltinCursor.sizeBottomRight: S.se_resize
+      else: S.default
+    # (siwin resets to the default on every enter, with a new serial)
+    if shapeShown == (wl.enterSerial, shape): return
+    shapeShown = (wl.enterSerial, shape)
+    shapeDevice.set_shape(wl.enterSerial, shape)
+
+proc figSetCursor(c: screen.CursorKind)
+proc figWindowOp(op: WindowOp; edge: ResizeEdge): bool
+
+proc applyWindowGeometry() =
+  ## Tell the compositor where the window is inside its surface (the shadow
+  ## is not part of it: snapping, tiling and placement use the window), and
+  ## let clicks on the outer shadow through to what is below.
+  when defined(linux):
+    if not shadowOn or appWindow.isNil: return
+    privateAccess WindowWayland
+    let wl = WindowWayland(appWindow)
+    let size = appWindow.logicalSize()
+    let w = size.x.round().int32
+    let h = size.y.round().int32
+    let m = margin.int32
+    if w <= 2 * m or h <= 2 * m: return
+    wl.xdgSurface.set_window_geometry(m, m, w - 2 * m, h - 2 * m)
+    let g = max(0'i32, m - ShadowGrab)
+    let sc = currentScale()
+    appWindow.setInputRegion(vec2(g.float32 * sc, g.float32 * sc),
+                             vec2((w - 2 * g).float32 * sc, (h - 2 * g).float32 * sc))
+
+proc installShadow(window: siwin.Window) =
+  ## A frameless Wayland window draws its own drop shadow in a margin around
+  ## it. The compositor sizes the window (configure) without it: hook the
+  ## configure to add the margin to the surface, and drop it while the
+  ## window is maximized, tiled or fullscreen.
+  when defined(linux):
+    if not (window of WindowWayland): return
+    privateAccess WindowWayland
+    let wl = WindowWayland(window)
+    if wl.useLibdecor or wl.xdgToplevel == nil or wl.xdgSurface == nil: return
+    let cb = cast[ptr `Xdg_toplevel / Callbacks`](wl.xdgToplevel.proxy.raw.impl)
+    let inner = cb.configure
+    if inner == nil: return
+    cb.configure = proc(width, height: int32; states: Wl_array) =
+      var flat = false
+      var isTiled = false
+      for st in states.toSeq(`Xdg_toplevel / State`):
+        case st
+        of `Xdg_toplevel / State`.maximized, `Xdg_toplevel / State`.fullscreen:
+          flat = true
+        of `Xdg_toplevel / State`.tiled_left, `Xdg_toplevel / State`.tiled_right,
+           `Xdg_toplevel / State`.tiled_top, `Xdg_toplevel / State`.tiled_bottom:
+          isTiled = true
+        else: discard
+      tiled = isTiled
+      let m = if flat or isTiled: 0'i32 else: ShadowSize.int32
+      let grow = 2 * (m - margin.int32)
+      margin = m
+      if width > 0 and height > 0:
+        inner(width + 2 * m, height + 2 * m, states)
+      else:
+        # the compositor leaves the size to us: keep the window, resize the
+        # surface for the new margin
+        if grow != 0:
+          let size = wl.logicalSize()
+          inner(int32(size.x.round()) + grow, int32(size.y.round()) + grow, states)
+        else:
+          inner(width, height, states)
+      applyWindowGeometry()
+    shadowOn = true
+
 proc figCreateWindow(layout: var ScreenLayout; icon: pointer; iconLen: int) =
   # MaxWindowWidth/MaxWindowHeight arrive as negative sizes. Neither backend
   # is available to test against here, so this driver does the safe half of
@@ -435,6 +621,7 @@ proc figCreateWindow(layout: var ScreenLayout; icon: pointer; iconLen: int) =
   # that up is a one-liner once the backend's own maximize can be verified.
   if layout.width < 0: layout.width = 1024
   if layout.height < 0: layout.height = 768
+  roundCorners = layout.frameless
   if not siwinInitialized:
     # siwin takes the X11 WM_CLASS / Wayland app_id from the window's initial
     # title, so open it under the program's own name (as the X11 driver sets
@@ -452,16 +639,21 @@ proc figCreateWindow(layout: var ScreenLayout; icon: pointer; iconLen: int) =
         renderer,
         size = ivec2(layout.width.int32, layout.height.int32),
         fullscreen = layout.fullScreen,
+        frameless = layout.frameless,
+        transparent = layout.frameless,   # its corners are see-through
         title = appName,
       )
     else:
       appWindow = newSiwinWindow(
         size = ivec2(layout.width.int32, layout.height.int32),
         fullscreen = layout.fullScreen,
+        frameless = layout.frameless,
+        transparent = layout.frameless,   # its corners are see-through
         title = appName,
       )
       renderer = newFigRenderer(atlasSize = 1024, backendState = SiwinRenderBackend())
     deferDecorationClose(appWindow)
+    if layout.frameless: installShadow(appWindow)
     useAutoScale = appWindow.configureUiScale()
     appGlobals = sharedSiwinGlobals()
     renderer.setupBackend(appWindow)
@@ -475,8 +667,8 @@ proc figCreateWindow(layout: var ScreenLayout; icon: pointer; iconLen: int) =
         let scale = currentScale().round().int
         queueEvent(input.Event(
           kind: WindowMetricsEvent,
-          x: toLogicalSize(e.size.x),
-          y: toLogicalSize(e.size.y),
+          x: toLogicalSize(e.size.x) - 2 * margin,
+          y: toLogicalSize(e.size.y) - 2 * margin,
           scaleX: scale,
           scaleY: scale,
           uiScale: 100,
@@ -498,16 +690,35 @@ proc figCreateWindow(layout: var ScreenLayout; icon: pointer; iconLen: int) =
       onTextInput: proc(e: siwin.TextInputEvent) =
         queueTextEvent(e.text),
       onMouseMove: proc(e: siwin.MouseMoveEvent) =
+        let x = toLogicalCoord(e.pos.x)
+        let y = toLogicalCoord(e.pos.y)
+        let edge = edgeAt(x, y)
+        if edge.hit:
+          # the window manager's resize cursor over the edge, as on a framed
+          # window; inside the window the app still sees the move
+          onEdge = true
+          showCursor(edgeCursor(edge.edge))
+          if edge.outside: return
+        elif onEdge:
+          onEdge = false
+          figSetCursor(appCursor)
         queueEvent(input.Event(
           kind: MouseMoveEvent,
-          x: toLogicalCoord(e.pos.x),
-          y: toLogicalCoord(e.pos.y),
+          x: x - margin,
+          y: y - margin,
         )),
       onMouseButton: proc(e: siwin.MouseButtonEvent) =
+        let x = toLogicalCoord(e.window.mouse.pos.x)
+        let y = toLogicalCoord(e.window.mouse.pos.y)
+        let edge = edgeAt(x, y)
+        if edge.outside:
+          if e.pressed and e.button == siwin.MouseButton.left:
+            discard figWindowOp(woResize, edge.edge)
+          return
         queueEvent(input.Event(
           kind: if e.pressed: MouseDownEvent else: MouseUpEvent,
-          x: toLogicalCoord(e.window.mouse.pos.x),
-          y: toLogicalCoord(e.window.mouse.pos.y),
+          x: x - margin,
+          y: y - margin,
           button: translateButton(e.button),
           clicks: 1,
         )),
@@ -537,8 +748,8 @@ proc figCreateWindow(layout: var ScreenLayout; icon: pointer; iconLen: int) =
 
   appWindow.refreshUiScale(useAutoScale)
   let size = appWindow.logicalSize()
-  layout.width = size.x.round().int
-  layout.height = size.y.round().int
+  layout.width = size.x.round().int - 2 * margin
+  layout.height = size.y.round().int - 2 * margin
   # FigDraw already rasterizes at the window's scale, fractional values
   # included, so the app draws in logical units and enlarges nothing.
   layout.scaleX = currentScale().round().int
@@ -550,7 +761,8 @@ proc figGetWindowLayout(): ScreenLayout =
     return ScreenLayout(scaleX: 1, scaleY: 1, uiScale: 100)
   let size = appWindow.logicalSize()
   let scale = currentScale().round().int
-  ScreenLayout(width: size.x.round().int, height: size.y.round().int,
+  ScreenLayout(width: size.x.round().int - 2 * margin,
+               height: size.y.round().int - 2 * margin,
                scaleX: scale, scaleY: scale, uiScale: 100)
 
 proc figRefresh() =
@@ -735,9 +947,10 @@ proc figBlitRGBA(pixels: ptr UncheckedArray[uint32]; w, h: int;
 
 
 proc figSetCursor(c: screen.CursorKind) =
-  if appWindow.isNil or appWindow.closed:
+  appCursor = c
+  if appWindow.isNil or appWindow.closed or onEdge:
     return
-  appWindow.cursor = Cursor(kind: siwin.CursorKind.builtin, builtin: case c
+  showCursor(case c
     of curDefault, curArrow: BuiltinCursor.arrow
     of curIbeam: BuiltinCursor.text
     of curWait: BuiltinCursor.wait
@@ -745,6 +958,33 @@ proc figSetCursor(c: screen.CursorKind) =
     of curHand: BuiltinCursor.pointingHand
     of curSizeNS: BuiltinCursor.sizeVertical
     of curSizeWE: BuiltinCursor.sizeHorizontal)
+
+proc figWindowOp(op: WindowOp; edge: ResizeEdge): bool =
+  ## Header-bar requests, handed to the compositor / window manager (it moves
+  ## and resizes, so snapping and tiling work as for any window). Called while
+  ## the pointer press that started it is still current: Wayland checks it.
+  if appWindow.isNil or not appWindow.opened: return false
+  result = true
+  case op
+  of woMove: appWindow.startInteractiveMove(none Vec2)
+  of woResize:
+    let e = case edge
+      of reLeft: Edge.left
+      of reRight: Edge.right
+      of reTop: Edge.top
+      of reBottom: Edge.bottom
+      of reTopLeft: Edge.topLeft
+      of reTopRight: Edge.topRight
+      of reBottomLeft: Edge.bottomLeft
+      of reBottomRight: Edge.bottomRight
+    appWindow.startInteractiveResize(e, none Vec2)
+  of woMinimize: appWindow.minimized = true
+  of woToggleMaximize: appWindow.maximized = not appWindow.maximized
+  of woClose: queueEvent(input.Event(kind: WindowCloseEvent))
+  of woMenu: appWindow.showWindowMenu(none Vec2)
+
+proc figIsMaximized(): bool =
+  not appWindow.isNil and appWindow.maximized
 
 proc figSetWindowTitle(title: string) =
   if not appWindow.isNil and appWindow.opened:
@@ -830,6 +1070,8 @@ proc initFigDrawSiwinDriver*() =
     setClipRect: figSetClipRect,
     setCursor: figSetCursor,
     setWindowTitle: figSetWindowTitle,
+    windowOp: figWindowOp,
+    isMaximized: figIsMaximized,
   )
   fontRelays = FontRelays(
     openFont: figOpenFont,

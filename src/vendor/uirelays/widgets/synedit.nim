@@ -132,7 +132,8 @@ type
   CellFlag* = enum
     cfBold,      ## draw with the bold face (org *emphasis*)
     cfItalic,    ## draw with the italic face (org /emphasis/)
-    cfHidden     ## not drawn at all (org markup chars / hidden link targets)
+    cfHidden,    ## not drawn at all (org markup chars / hidden link targets)
+    cfPill       ## drawn as a rounded label (org TODO keywords, tags, dates)
   CellFlags* = set[CellFlag]
 
   Cell* = object
@@ -1286,7 +1287,9 @@ proc highlightLine(s: var SynEdit; oldCursor: Natural) =
   let initialState = if first == 0: TokenClass.None else: s.getCell(first-1).s
   s.highlight(first, last, initialState)
 
+proc styleOrgModern(s: var SynEdit; first, last: int)   # wkb/orgmodern
 include wkb/folds
+include wkb/orgmodern
 
 proc highlightFrom(s: var SynEdit; pos: Natural) =
   ## Re-highlight from the start of the line `pos` is in to the end of the
@@ -3113,6 +3116,7 @@ type
     font: Font
     oldX, maxY, lineH, spaceWidth: int
     lineNoWrap: bool          ## this row draws past the edge (clipped) not wrapped
+    pill: bool                ## the run being drawn is a label (cfPill)
     startedWith: int              ## where the line being drawn begins
     chars: array[CharBufSize, char]
     toCursor: array[CharBufSize, int]
@@ -3340,6 +3344,20 @@ proc drawToken(db: var DrawBuf; tc: TokenClass; fg, bg: Color) =
   let runFont = db.font
   defer: db.font = runFont
   db.font = styledFont(runFont, db.s[].theme.style[tc])
+  if db.pill:
+    # an org-modern label: text in the background colour on a rounded pill
+    # of the token's colour, a little apart from its neighbours
+    const pad = 5
+    const gap = 2
+    let ext = db.runExtent(0, db.charsLen - 1)
+    if db.lineNoWrap or
+       db.dim.x + ext.w + 2 * (pad + gap) + db.spaceWidth <= db.dim.w:
+      db.dim.x += gap
+      fillPill(rect(db.dim.x, db.dim.y + 1, ext.w + 2 * pad, db.lineH - 2), fg)
+      db.dim.x += pad
+      db.drawRun(0, db.charsLen - 1, db.s[].theme.bg, fg)
+      db.dim.x += pad + gap
+      return
   if rfColorLiterals notin db.s[].flags:
     db.drawRun(0, db.charsLen - 1, fg, bg)
     return
@@ -3402,6 +3420,7 @@ proc drawTextLine(s: var SynEdit; i: int; dim: var Rect; blink: bool): int =
           db.chars[db.charsLen] = '\0'
           db.toCursor[db.charsLen] = db.i
           if db.charsLen >= 1 and cfHidden notin styleFlags:
+            db.pill = cfPill in styleFlags
             db.drawToken(tokenClass, s.theme.fg[tokenClass], styleBg)
           elif db.i == s.cursor.int:
             db.cursorDim = db.dim
@@ -3463,6 +3482,7 @@ proc drawTextLine(s: var SynEdit; i: int; dim: var Rect; blink: bool): int =
       db.toCursor[db.charsLen] = db.i
       if db.charsLen >= 1:
         if cfHidden notin styleFlags:
+          db.pill = cfPill in styleFlags
           db.drawToken(tokenClass, s.theme.fg[tokenClass], styleBg)
         tokenClass = s.getCell(db.i).s
         styleBg = s.getBg(db.i)

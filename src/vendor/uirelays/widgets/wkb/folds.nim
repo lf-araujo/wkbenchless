@@ -277,6 +277,7 @@ proc highlightOrg(s: var SynEdit; first, last: int) =
           p = q + 3
           continue
       inc p
+  s.styleOrgModern(first, last)          # TODO / tags / dates as pills
   # Drop folds that no longer sit on a block start (edits shifted the buffer).
   var kept: seq[int]
   for f in s.foldedBlocks:

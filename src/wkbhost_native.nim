@@ -101,7 +101,8 @@ proc applyTheme*(name: string) = api.applyTheme(name)
 proc addChannel*(url: string) = api.addChannel(url)
   ## A package channel: a git repo (or local folder) with a channel.json.
 proc setOpt*(name: string; value: string) = api.setStringOpt(name, value)
-  ## String settings: gTerminalDir, gZoteroDir, and any a package registers.
+  ## String settings: gTerminalDir, gZoteroDir, gAgendaDir (the
+  ## agenda's project folder), and any a package registers.
 proc setOpt*(name: string; value: int) = api.setIntOpt(name, int64(value))
   ## Integer settings: gRemoteLaunchTimeout, gLatexDpi.
 proc setOpt*(name: string; value: bool) = api.setBoolOpt(name, cint(ord(value)))

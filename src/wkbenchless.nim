@@ -17,6 +17,9 @@ import wkbnativeconfig     # config.nim, compiled to a cached library
 when defined(wkbVmConfig): import wkbvmconfig   # its fallback where it cannot be compiled
 when defined(wkbNimc): import wkbnimc   # `config-build`: Nim + libtcc inside the editor
 import wkbdesktop
+import wkbheaderbar      # the header bar: layout and hit-testing
+import wkbmenubar        # the menus in the system's (global) menu bar
+import wkbagenda         # the project's open TODOs, in place of the scratch
 import wkbpty
 import wkbctrl
 import wkbctlclient       # `wkbenchless ctl <verb>`: the control client
@@ -94,22 +97,25 @@ proc langLabel(app: App): string =
     elif app.filePath.len > 0: splitFile(app.filePath).ext.strip(chars = {'.'}).toUpperAscii
     else: "Text"
 
-proc fitText(app: App; s: string; maxPx: int): string =
-  ## Middle-ellipsize S to fit MAXPX pixels, keeping head + tail (so a long file
-  ## name shows its distinguishing prefix and its extension). Prevents palette
-  ## rows / the dir prompt from overflowing the box.
+proc fitText(font: Font; s: string; maxPx: int): string =
+  ## Middle-ellipsize S to fit MAXPX pixels in FONT, keeping head + tail (so a
+  ## long file name shows its distinguishing prefix and its extension).
+  ## Prevents palette rows / the dir prompt from overflowing the box.
   if maxPx <= 0: return ""
-  if measureText(app.font, s).w <= maxPx: return s
+  if measureText(font, s).w <= maxPx: return s
   const ell = "\u2026"
   var head = s.len div 2
   var tail = s.len - head
   while head + tail > 0:
     let cand = s[0 ..< head] & ell & s[s.len - tail ..< s.len]
-    if measureText(app.font, cand).w <= maxPx: return cand
+    if measureText(font, cand).w <= maxPx: return cand
     if head >= tail and head > 0: dec head
     elif tail > 0: dec tail
     else: break
   ell
+
+proc fitText(app: App; s: string; maxPx: int): string =
+  fitText(app.font, s, maxPx)            # in the editor's font
 
 # --- hand-drawn toolbar icons ------------------------------------------------
 # The toolbar font is a monospace coding font (Hack/Consolas/Menlo) with no glyph
@@ -141,6 +147,45 @@ proc drawOpenIcon(r: Rect; c: Color) =          # a folder with a tab
   icoH(ix, iy + 1, 7, c)                         # tab top
   icoV(ix + 7, iy + 1, 2, c)                     # tab right edge
   icoBox(ix, iy + 3, s, s - 4, c)                # folder body
+
+proc fillRounded(r: Rect; rad: int; c: Color) =
+  ## A rectangle with rounded corners (a pill when `rad` is half its height),
+  ## from one-pixel rows: the header bar's tabs and buttons, in the style of
+  ## Merenda's document tabs and GNOME's header bars.
+  let rad = min(rad, min(r.w, r.h) div 2)
+  if rad <= 0: fillRect(r, c); return
+  fillRect(rect(r.x, r.y + rad, r.w, r.h - 2 * rad), c)
+  for i in 0 ..< rad:
+    let dy = float(rad - i) - 0.5
+    let inset = int(round(float(rad) - sqrt(max(0.0, float(rad * rad) - dy * dy))))
+    fillRect(rect(r.x + inset, r.y + i, r.w - 2 * inset, 1), c)
+    fillRect(rect(r.x + inset, r.y + r.h - 1 - i, r.w - 2 * inset, 1), c)
+
+proc drawCross(r: Rect; c: Color; size: int) =
+  ## A × of `size` px, two pixels thick, centred in `r` (close buttons).
+  let cx = r.x + r.w div 2 - size div 2
+  let cy = r.y + r.h div 2 - size div 2
+  for t in 0 .. 1:
+    drawLine(cx + t, cy, cx + size - 1 + t, cy + size - 1, c)
+    drawLine(cx + size - 1 + t, cy, cx + t, cy + size - 1, c)
+
+proc drawWindowControl(part: HeaderPart; r: Rect; c: Color; maximized: bool) =
+  ## The glyph on a round window button: _ (minimize), □ or two overlapping
+  ## squares (maximize / restore), × (close).
+  let g = max(8, r.w * 2 div 5)
+  let gx = r.x + (r.w - g) div 2
+  let gy = r.y + (r.h - g) div 2
+  case part
+  of hpMinimize: fillRect(rect(gx, gy + g - 2, g, 2), c)
+  of hpMaximize:
+    if maximized:                        # restore: a square behind a square
+      let o = 3
+      fillRect(rect(gx + o, gy, g - o, 1), c)          # back square: top edge
+      fillRect(rect(gx + g - 1, gy, 1, g - o), c)      # and right edge
+      drawFrame(rect(gx, gy + o, g - o, g - o), c, 2)  # front square
+    else: drawFrame(rect(gx, gy, g, g), c, 2)
+  of hpClose: drawCross(r, c, g)
+  else: discard
 
 proc drawSaveIcon(r: Rect; c: Color) =          # a floppy disk
   const s = 14
@@ -731,54 +776,46 @@ proc stateColor(t: TabInfo): Color =
     if t.detail == "lockout?": color(215, 70, 60) else: color(80, 145, 225)
   of tsEnded: color(140, 140, 140)
 
-proc dotSize(lineH: int): int = max(4, lineH div 3)
+proc dotSize(lineH: int): int = max(6, lineH div 3)
+
+proc sessionBarH(lineH: int): int = lineH + 8
+  ## The session tab bar's height: room around the pill tabs, like the header.
+
+proc chipCloseW(lineH: int): int = max(12, lineH * 2 div 3)
+  ## A session tab's close ×, a round button inside the pill.
 
 proc chipWidth(app: App; t: TabInfo; lineH: int): int =
-  ## Width of a chip's body (state dot + text), without its [X].
-  4 + dotSize(lineH) + measureText(app.font, " " & chipText(t) & " ").w
-
-proc tabWindow(widths: seq[int]; cur, avail, availWithArrows: int):
-    tuple[first, last: int; arrows: bool] =
-  ## Which tabs a tab bar shows. All of them when their widths (each already
-  ## including its gap) fit in `avail`: no ◀ ▶. Otherwise ◀ ▶ take room
-  ## (`availWithArrows` is left) and the bar shows a run of tabs that holds
-  ## `cur`, as far left as it can; the arrows step to the hidden ones.
-  if widths.len == 0: return (0, -1, false)
-  var total = 0
-  for w in widths: total += w
-  if total <= avail: return (0, widths.high, false)
-  let c = clamp(cur, 0, widths.high)
-  var first = 0
-  var span = 0
-  for i in 0 .. c: span += widths[i]
-  while first < c and span > availWithArrows:   # drop tabs off the left
-    span -= widths[first]; inc first
-  var last = c
-  while last < widths.high and span + widths[last + 1] <= availWithArrows:
-    inc last; span += widths[last]
-  (first, last, true)
+  ## Width of a whole pill: padding, state dot, text, its close ×.
+  10 + dotSize(lineH) + 6 + measureText(app.font, chipText(t)).w + 6 +
+    chipCloseW(lineH) + 6
 
 proc sessionTabLayout(app: App; r: Rect; lineH: int):
-    tuple[chips: seq[tuple[key: string; r, xr: Rect]]; prev, next: Rect] =
-  ## The session tab bar's chips (each with its [X]) and, when they overflow,
-  ## its ◀ ▶ -- shared by drawing and clicking so they always agree.
+    tuple[chips: seq[tuple[key: string; r, xr: Rect]]; prev, next, minimize: Rect] =
+  ## The session tab bar's pill tabs (each with its close ×), its [_] and,
+  ## when they overflow, its ◀ ▶ -- shared by drawing, hovering and clicking
+  ## so they always agree.
   let keys = app.tabKeys()
-  let xw = lineH
+  let bar = sessionBarH(lineH)
+  let ph = lineH + 2                                   # a pill's height
+  let py = r.y + (bar - ph) div 2
+  let cw = chipCloseW(lineH)
   var widths: seq[int]
-  for k in keys: widths.add chipWidth(app, tabInfo(app, k), lineH) + xw + 4
-  let aw = lineH + 4                                   # one arrow chip
-  let right = r.x + r.w - lineH - 6                    # stop short of [_]
+  for k in keys: widths.add chipWidth(app, tabInfo(app, k), lineH) + 4
+  result.minimize = rect(r.x + r.w - ph - 6, py, ph, ph)
+  let aw = ph                                          # one arrow button
+  let right = result.minimize.x - 6                    # stop short of [_]
   let curIdx = max(0, keys.find(app.currentTabKey()))
-  let win = tabWindow(widths, curIdx, right - (r.x + 4),
-                      right - (r.x + 4) - 2 * aw - 8)
-  var cx = r.x + 4
+  let win = tabWindow(widths, curIdx, right - (r.x + 6),
+                      right - (r.x + 6) - 2 * aw - 8)
+  var cx = r.x + 6
   for i in win.first .. win.last:
-    let lw = widths[i] - xw - 4
-    result.chips.add (keys[i], rect(cx, r.y, lw, lineH), rect(cx + lw, r.y, xw, lineH))
+    let w = widths[i] - 4
+    result.chips.add (keys[i], rect(cx, py, w, ph),
+                      rect(cx + w - cw - 6, py + (ph - cw) div 2, cw, cw))
     cx += widths[i]
   if win.arrows:
-    result.prev = rect(right - 2 * aw - 4, r.y, aw, lineH)
-    result.next = rect(right - aw, r.y, aw, lineH)
+    result.prev = rect(right - 2 * aw - 4, py, aw, ph)
+    result.next = rect(right - aw, py, aw, ph)
 
 proc stepTab(app: var App; delta: int) =
   ## The session bar's ◀ ▶: select the neighbouring tab (wraps).
@@ -859,7 +896,14 @@ proc main() =
           discard freopen("CONOUT$", "w", stderr)
       quit(ctlClient(params[1 .. ^1]))
 
-  var screen = createWindow(960, 700)
+  # The header bar replaces the system title bar where the driver can hand
+  # moving and resizing to the compositor (the GPU driver); M-x
+  # toggle-header-bar (next start) or WKB_HEADER_BAR=0 keeps the system's.
+  loadState()
+  let wantHeaderBar = getEnv("WKB_HEADER_BAR") != "0" and
+                      gState.getOrDefault("headerBar", "true") != "false"
+  var screen = createWindow(960, 700, frameless = wantHeaderBar)
+  gHeaderBar = screen.frameless           # honoured: the editor draws the frame
   setWindowTitle("wkbenchless")
   var metrics, bigMetrics: FontMetrics
   var fontSize = 16   # ~12pt at 96dpi
@@ -874,10 +918,14 @@ proc main() =
   var uiMetrics: FontMetrics
   var uiFont = openFont(fontPath, max(9, fontSize - 4), uiMetrics)  # chrome text
   var uiLineH = uiMetrics.lineHeight
+  var uiBoldMetrics: FontMetrics                # the header bar's window title
+  var uiBoldFont = openFont(facePath("Bold"), max(9, fontSize - 4), uiBoldMetrics)
   proc applyEmphasisFonts(ed: var SynEdit) =
     ed.setEmphasisFonts(boldFont, italicFont, boldItalicFont, captionFont)
 
   registerBuiltins()
+  defcommand("agenda", "Agenda: the open TODOs under the project folder (gAgendaDir)",
+             openAgenda)
   var app = App(ed: createSynEdit(font),
                 objects: createSynEdit(font), help: createSynEdit(font),
                 curLang: "r", curSession: "default", focus: "editor",
@@ -918,6 +966,16 @@ proc main() =
     if paramStr(i) == "--goto":
       try: app.ed.gotoLine(parseInt(paramStr(i + 1)), 0)
       except ValueError: discard
+  # More files on the command line: each in a buffer (tab) of its own, the
+  # first one staying in front.
+  if app.filePath.len > 0:
+    var i = 2
+    while i <= paramCount():
+      let p = paramStr(i)
+      if p == "--goto": i += 2; continue
+      if not p.startsWith("-") and fileExists(p): openFile(app, absolutePath(p))
+      inc i
+    if app.curBuf != 0: switchToBuffer(app, 0)
 
   configure(app)            # user config (wkbconfig.nim) -- full-typed, no ABI
   app.ed.imageDefaultWidth = gInlineImageWidth   # config may set gInlineImageWidth
@@ -1019,6 +1077,11 @@ proc main() =
   var lastBlink = epochTime()
   var lastDiffTick = 0.0
   var lastJobTick = 0.0
+  # The [☰] menu's commands in the system's menu bar: the global menu over
+  # D-Bus (Linux, when a registrar takes it) or the macOS menu bar.
+  discard menubarStart(buildMenus(keysFor))
+  var lastMenuTick = epochTime()
+  var menuActive = menubarActive()
   while app.running:
     let livePane = not app.sessionHidden and
                    (app.termActive >= 0 or currentSession(app) != nil)
@@ -1064,6 +1127,16 @@ proc main() =
     if diffAutoClose(app): needRedraw = true  # an untouched diff times out
     if app.diffActive and not app.diffPinned and epochTime() - lastDiffTick >= 1.0:
       needRedraw = true; lastDiffTick = epochTime()   # tick the countdown
+    if agendaTick(app): needRedraw = true     # a project scan finished
+    for cmd in menubarClicks():               # chosen from the menu bar
+      if gCommands.hasKey(cmd): gCommands[cmd].run(app)
+      needRedraw = true
+    if epochTime() - lastMenuTick >= 1.0:
+      lastMenuTick = epochTime()
+      menubarUpdate(buildMenus(keysFor))      # shortcuts follow the keymap
+    if menubarActive() != menuActive:         # the global menu came or went
+      menuActive = not menuActive
+      needRedraw = true
     if not app.sessionHidden and epochTime() - lastJobTick >= 1.0 and
        runningJobsLabel(app).len > 0:
       needRedraw = true; lastJobTick = epochTime()    # tick the job strip's clock
@@ -1187,6 +1260,7 @@ proc main() =
       captionFont = openFont(fontPath, fontSize + 2, emMetrics)
       uiFont = openFont(fontPath, max(9, fontSize - 4), uiMetrics)
       uiLineH = uiMetrics.lineHeight
+      uiBoldFont = openFont(facePath("Bold"), max(9, fontSize - 4), uiBoldMetrics)
       lineH = metrics.lineHeight
       app.font = font; app.bigFont = bigFont
       app.ed.setFont(font)
@@ -1199,10 +1273,14 @@ proc main() =
     let lay = if app.srcEdit: laySrc
               elif (app.sessions.len > 0 or app.terminals.len > 0) and not app.sessionHidden: layPlain
               else: layBare
-    let toolbarH = if gToolbar: lineH + 8 else: 0   # 0: no top bar at all
-    if not gToolbar: toolbarMenuOpen = false       # its [☰] menu goes with it
+    # The top bar: the header bar (the window's title bar, when the system's
+    # is off) or the toolbar under the system's; hidden only when it is not
+    # what moves the window.
+    let toolbarH = if gToolbar or gHeaderBar: headerHeight(uiLineH) else: 0
+    if toolbarH == 0: toolbarMenuOpen = false      # its [☰] menu goes with it
+    if menuActive: toolbarMenuOpen = false         # the menus are in the menu bar
     var cells = resolve(lay, screen.width, screen.height - toolbarH, lineH)
-    for _, c in cells.mpairs: c.y += toolbarH   # push panes below the header toolbar
+    for _, c in cells.mpairs: c.y += toolbarH   # push panes below the header bar
 
     # --- header toolbar: chips that run commands, plus a [☰] menu -----------
     const tbBtns = [("Open", "open-file"), ("Save", "save"),
@@ -1219,45 +1297,22 @@ proc main() =
                     ("Increase font", "zoom-in"), ("Decrease font", "zoom-out")]
     const iconCmds = ["open-file", "save", "export", "find",   # hand-drawn icons
                       "src-edit-block"]
-    var toolbarRects: seq[tuple[r: Rect; cmd, label: string]]
-    var bufferTabRects: seq[tuple[r: Rect; idx: int; xr: Rect]]  # tab body + its [x]
-    if gToolbar:
-      var x = 6
-      for (label, cmd) in tbBtns:
-        let w = if cmd in iconCmds: toolbarH + 2           # square-ish icon button
-                else: measureText(app.font, label).w + 16
-        toolbarRects.add (rect(x, 4, w, toolbarH - 8), cmd, label)
-        x += w + 4
-      # ◀/▶ cycle buffers, docked just left of [☰] -- only when the tabs
-      # overflow the line; the bar then shows a run of tabs holding the current
-      # buffer, and the arrows reach the others.
-      const aw = 26                        # arrow chip width
-      const mw = 30      # the [☰] button (drawn as three bars, not a glyph)
-      let xw = toolbarH - 8                # a tab's [x]
-      var widths: seq[int]                 # each tab's natural width + gap
-      if gBufferTabs:
-        for b in app.buffers:
-          let full = " " & (if b.ed.changed: "*" else: "") & bufName(b) & " "
-          widths.add measureText(app.font, full).w + 4 + xw + 4
-      let roomAll = screen.width - mw - 6 - 8 - x
-      let roomArrows = screen.width - mw - 6 - 2 * aw - 20 - x   # tabs stop at the ◀
-      let win = tabWindow(widths, app.curBuf, roomAll, roomArrows)
-      if win.arrows:
-        toolbarRects.add (rect(screen.width - mw - 6 - 2 * aw - 8, 4, aw, toolbarH - 8),
-                          "prev-buffer", "◀")
-        toolbarRects.add (rect(screen.width - mw - 6 - aw - 4, 4, aw, toolbarH - 8),
-                          "next-buffer", "▶")
-      toolbarRects.add (rect(screen.width - mw - 6, 4, mw, toolbarH - 8), "__menu__", "")
-      # buffer tabs (optional): one per open buffer -- click to switch, [x] to
-      # close. A lone tab too wide for the line SHRINKS (middle-ellipsized name).
-      let tabsRight = x + (if win.arrows: roomArrows else: roomAll)
-      for i in win.first .. win.last:
-        let avail = tabsRight - x - xw - 4
-        if avail < 40: break                    # not even a stub fits
-        let lw = min(widths[i] - xw - 4, avail)
-        bufferTabRects.add (rect(x, 4, lw + xw, toolbarH - 8), i,
-                            rect(x + lw, 4, xw, toolbarH - 8))
-        x += lw + xw + 4
+    let tabCloseW = 16                       # a tab's close button
+    var header: HeaderLayout
+    template buildHeader() =
+      if toolbarH > 0:
+        var btns: seq[HeaderButton]
+        for (label, cmd) in tbBtns:
+          btns.add (cmd, if cmd in iconCmds: IconButtonW
+                         else: measureText(uiFont, label).w + 16)
+        var tw: seq[int]
+        if gBufferTabs:
+          for b in app.buffers:
+            let nm = (if b.ed.changed: "*" else: "") & bufName(b)
+            tw.add measureText(uiFont, nm).w + 22 + tabCloseW
+        header = layoutHeader(screen.width, toolbarH, btns, tw, app.curBuf,
+                              gHeaderBar, tabCloseW, not menuActive)
+    buildHeader()
     var menuRects: seq[tuple[r: Rect; cmd, label: string]]
     if toolbarMenuOpen:
       var mw = 24
@@ -1274,45 +1329,52 @@ proc main() =
        e.y >= gStatusCircleRect.y and e.y < gStatusCircleRect.y + gStatusCircleRect.h:
       gStatusCircleClick(app)
       consumed = true
-    if e.kind == MouseDownEvent and e.button == LeftButton and not consumed:
-      var chromeHit = false
-      if toolbarMenuOpen:
-        chromeHit = true                    # any click resolves the open menu
-        for it in menuRects:
-          if e.x >= it.r.x and e.x < it.r.x + it.r.w and
-             e.y >= it.r.y and e.y < it.r.y + it.r.h:
-            if gCommands.hasKey(it.cmd): gCommands[it.cmd].run(app)
-            break
-        toolbarMenuOpen = false
-      elif e.y < toolbarH:
-        var hit = false
-        for it in toolbarRects:
-          if e.x >= it.r.x and e.x < it.r.x + it.r.w:
-            hit = true
-            if it.cmd == "__menu__":
-              toolbarMenuOpen = true; toolbarMenuX = it.r.x + it.r.w
-            elif gCommands.hasKey(it.cmd): gCommands[it.cmd].run(app)
-            else: app.msg = it.cmd & " unavailable"
-            break
-        if not hit:
-          for bt in bufferTabRects:
-            if e.x >= bt.r.x and e.x < bt.r.x + bt.r.w:
-              hit = true
-              if e.x >= bt.xr.x:                 # the tab's [x]
-                if app.buffers.len <= 1:
-                  quitCmd(app)                   # closing the last tab closes the window
-                else:
-                  let n = app.buffers.len
-                  killBufferAt(app, bt.idx)
-                  if app.buffers.len < n:        # killed: re-sync this frame's rects
-                    var keep: seq[tuple[r: Rect; idx: int; xr: Rect]]
-                    for t in bufferTabRects:
-                      if t.idx == bt.idx: continue
-                      keep.add (t.r, (if t.idx > bt.idx: t.idx - 1 else: t.idx), t.xr)
-                    bufferTabRects = keep
-              else: switchToBuffer(app, bt.idx)
+    # No system frame: the window's edges resize it, before anything below
+    # takes the press (the compositor does the resizing).
+    if gHeaderBar and not consumed and e.kind == MouseDownEvent and
+       e.button == LeftButton and not isMaximized():
+      let (onEdge, edge) = resizeEdgeAt(screen.width, screen.height, e.x, e.y)
+      if onEdge and windowOp(woResize, edge): consumed = true
+    proc closeTab(app: var App; idx: int) =
+      if app.buffers.len <= 1: quitCmd(app)   # the last tab closes the window
+      else: killBufferAt(app, idx)
+    if e.kind == MouseDownEvent and not consumed and
+       (toolbarMenuOpen or (toolbarH > 0 and e.y < toolbarH)):
+      var chromeHit = true
+      if toolbarMenuOpen:                   # any click resolves the open menu
+        if e.button == LeftButton:
+          for it in menuRects:
+            if e.x >= it.r.x and e.x < it.r.x + it.r.w and
+               e.y >= it.r.y and e.y < it.r.y + it.r.h:
+              if gCommands.hasKey(it.cmd): gCommands[it.cmd].run(app)
               break
-        chromeHit = hit
+        toolbarMenuOpen = false
+      else:
+        let it = header.hitHeader(e.x, e.y)
+        case e.button
+        of LeftButton:
+          case it.part
+          of hpButton:
+            if gCommands.hasKey(it.cmd): gCommands[it.cmd].run(app)
+            else: app.msg = it.cmd & " unavailable"
+          of hpMenu: toolbarMenuOpen = true; toolbarMenuX = it.r.x + it.r.w
+          of hpPrev: prevBuffer(app)
+          of hpNext: nextBuffer(app)
+          of hpTab: switchToBuffer(app, it.idx)
+          of hpTabClose: closeTab(app, it.idx)
+          of hpMinimize: discard windowOp(woMinimize)
+          of hpMaximize: discard windowOp(woToggleMaximize)
+          of hpClose: discard windowOp(woClose)   # as the system's close: unsaved work is guarded
+          of hpDrag:
+            if gHeaderBar:                    # GNOME: drag moves, double-click maximizes
+              if e.clicks >= 2: discard windowOp(woToggleMaximize)
+              else: discard windowOp(woMove)
+          of hpNone: chromeHit = false
+        of RightButton:
+          if it.part == hpDrag and gHeaderBar: discard windowOp(woMenu)
+        of MiddleButton:
+          if it.part in {hpTab, hpTabClose}: closeTab(app, it.idx)
+        buildHeader()                         # a tab may have gone, or the buffer changed
       if chromeHit: consumed = true
 
     # --- find/replace panel: its toggles, fields and buttons -----------------
@@ -1390,19 +1452,20 @@ proc main() =
       # chip's [x] to close that one tab.
       if cells.hasKey("session"):
         let r = cells["session"]
-        if e.y >= r.y and e.y < r.y + lineH:
-          if e.x >= r.x + r.w - lineH:          # [_] minimize the panel
+        if e.y >= r.y and e.y < r.y + sessionBarH(lineH):
+          let lay = sessionTabLayout(app, r, lineH)
+          if e.x >= lay.minimize.x - 3:         # [_] minimize the panel
             app.sessionHidden = true; app.focus = "editor"
           else:
-            let lay = sessionTabLayout(app, r, lineH)
             if lay.prev.w > 0 and e.x >= lay.prev.x and e.x < lay.prev.x + lay.prev.w:
               stepTab(app, -1)                  # ◀
             elif lay.next.w > 0 and e.x >= lay.next.x and e.x < lay.next.x + lay.next.w:
               stepTab(app, 1)                   # ▶
             else:
               for c in lay.chips:
-                if e.x >= c.r.x and e.x < c.xr.x + c.xr.w:
-                  if e.x >= c.xr.x: closeTab(app, c.key)   # the chip's [x]
+                if e.x >= c.r.x and e.x < c.r.x + c.r.w:
+                  if e.x >= c.xr.x - 3 and e.x < c.xr.x + c.xr.w + 3:
+                    closeTab(app, c.key)        # the tab's ×
                   else: selectTab(app, c.key)
                   break
     # Chrome colors from the active theme (re-read each frame so a palette
@@ -1453,7 +1516,7 @@ proc main() =
       if overDiff and e.kind in {MouseWheelEvent, MouseDownEvent}:
         app.diffPinned = true                 # touched: it stays until Esc/q
       if e.kind == MouseWheelEvent and overDiff:
-        app.diffScroll += e.wheelLines
+        app.diffScroll -= e.wheelLines   # wheel up (positive) = earlier lines
       let redFg = app.theme.ed.fg[TokenClass.Red]
       let greenFg = app.theme.ed.fg[TokenClass.Green]
       let removedBg = blend(bg, redFg, 22)
@@ -1501,7 +1564,12 @@ proc main() =
       editorRect = cells["editor"]
       block:                           # per-extension reading margin: the editor
         # applies it per line (prose only; code blocks & tables stay full width).
-        let ext = splitFile(app.filePath).ext.toLowerAscii.strip(chars = {'.'})
+        var ext = splitFile(app.filePath).ext.toLowerAscii.strip(chars = {'.'})
+        if ext.len == 0:               # *scratch*, *Help*: no file, go by the mode
+          ext = case app.ed.lang
+                of langOrg: "org"
+                of langMarkdown: "md"
+                else: ""
         let want = gReadingMargins.getOrDefault(ext, 0)
         app.ed.readingMargin = min(want, max(0, (editorRect.w - 240) div 2))  # keep >=240px of text
       let act = app.ed.draw(evFor("editor"), editorRect, focused = app.focus == "editor" and not overlay)
@@ -1534,46 +1602,65 @@ proc main() =
     if cells.hasKey("session"):
       let r = cells["session"]
       fillRect(r, sessBg)
-      let bh = lineH                       # top row = session tab bar
-      # tab bar: one chip per tab (sessions + the terminal), each with its own
-      # [x] to close it, then a [_] to minimize the whole panel.
-      fillRect(rect(r.x, r.y, r.w, bh), app.theme.tabBarBg)
+      let bh = sessionBarH(lineH)          # top row = session tab bar
+      # tab bar, in the header bar's style: pill tabs (the current one filled,
+      # the hovered one tinted) with a state dot and a close × shown on the
+      # current and hovered ones, flat buttons that light up under the pointer.
+      let barBg = app.theme.tabBarBg
+      fillRect(rect(r.x, r.y, r.w, bh), barBg)
+      fillRect(rect(r.x, r.y + bh - 1, r.w, 1), app.theme.dividerColor)
       let curKey = app.currentTabKey()
       let tabLay = sessionTabLayout(app, r, lineH)
-      var cx = r.x + 4                     # where the chips end (job strip after)
+      proc hover(q: Rect): bool =
+        q.w > 0 and lastMouse.x >= q.x and lastMouse.x < q.x + q.w and
+          lastMouse.y >= q.y and lastMouse.y < q.y + q.h
+      var cx = r.x + 6                     # where the tabs end (job strip after)
       for c in tabLay.chips:
         let active = c.key == curKey
-        let chipBg = if active: app.theme.chipActiveBg else: app.theme.chipBg
+        let hot = hover(c.r)
+        var chipBg = barBg
+        if active: chipBg = app.theme.chipActiveBg
+        elif hot: chipBg = app.theme.chipBg
+        if chipBg != barBg: fillRounded(c.r, c.r.h div 2, chipBg)
         let chipFg = if active: app.theme.chipActiveFg else: app.theme.chipFg
         let t = tabInfo(app, c.key)
-        let xw = c.xr.w
         let d = dotSize(lineH)
-        fillRect(rect(c.r.x, r.y, c.r.w + xw, bh), chipBg)
-        fillRect(rect(c.r.x + 4, r.y + (bh - d) div 2, d, d), stateColor(t))
-        discard drawText(app.font, c.r.x + 4 + d, r.y, " " & chipText(t) & " ", chipFg, chipBg)
-        fillRect(c.xr, app.theme.closeBg)   # per-tab [X] close button
-        discard drawText(boldFont, c.xr.x + xw div 3, r.y, "X",
-                         color(255, 255, 255), app.theme.closeBg)
-        cx = c.xr.x + xw + 4
+        fillRounded(rect(c.r.x + 10, c.r.y + (c.r.h - d) div 2, d, d), d div 2,
+                    stateColor(t))
+        let tx = c.r.x + 10 + d + 6
+        discard drawText(app.font, tx, c.r.y + (c.r.h - lineH) div 2,
+                         fitText(app.font, chipText(t), c.xr.x - 6 - tx),
+                         chipFg, chipBg)
+        if active or hot:                  # the close ×, red under the pointer
+          let cs = max(8, c.xr.w div 2)
+          if hover(c.xr):
+            fillRounded(c.xr, c.xr.w div 2, app.theme.closeBg)
+            drawCross(c.xr, color(255, 255, 255), cs)
+          else:
+            drawCross(c.xr, chipFg, cs)
+        cx = c.r.x + c.r.w + 4
       for (ar, glyph) in [(tabLay.prev, "◀"), (tabLay.next, "▶")]:
         if ar.w == 0: continue             # everything fits: no arrows
-        fillRect(ar, app.theme.chipBg)
+        let abg = if hover(ar): app.theme.chipBg else: barBg
+        if abg != barBg: fillRounded(ar, 6, abg)
         let gw = measureText(app.font, glyph).w
-        discard drawText(app.font, ar.x + (ar.w - gw) div 2, r.y, glyph,
-                         app.theme.chipFg, app.theme.chipBg)
+        discard drawText(app.font, ar.x + (ar.w - gw) div 2,
+                         ar.y + (ar.h - lineH) div 2, glyph, app.theme.chipFg, abg)
       if tabLay.prev.w > 0: cx = r.x + r.w   # arrows fill the bar: no job strip
-      let mr = rect(r.x + r.w - bh, r.y, bh, bh)   # [_] minimize button
+      let mr = tabLay.minimize             # [_] minimize button
       block jobStripDraw:            # right-aligned: the run(s) in flight + queue
         let strip = jobStrip(app)
         if strip.len == 0: break jobStripDraw
         let sw = measureText(app.font, strip).w
         let sx = max(cx + 8, mr.x - sw - 8)
-        if sx + 40 < mr.x:           # (drop it rather than overlap the chips)
-          discard drawText(app.font, sx, r.y, strip, app.theme.chipActiveFg, app.theme.tabBarBg)
-      fillRect(mr, app.theme.minBg)
-      # the "_" as a drawn underline, one pixel clear of the button's floor
-      let uw = bh div 2
-      fillRect(rect(mr.x + (bh - uw) div 2, r.y + bh - 3, uw, 2), color(0, 0, 0))
+        if sx + 40 < mr.x:           # (drop it rather than overlap the tabs)
+          discard drawText(app.font, sx, r.y + (bh - lineH) div 2, strip,
+                           app.theme.chipActiveFg, barBg)
+      if hover(mr): fillRounded(mr, 6, app.theme.chipBg)
+      # the "_" as a short bar, low in the button, like the window's minimize
+      let uw = max(8, mr.w * 2 div 5)
+      fillRect(rect(mr.x + (mr.w - uw) div 2, mr.y + (mr.h + uw) div 2 - 2, uw, 2),
+               app.theme.chipFg)
       let body = rect(r.x, r.y + bh, r.w, max(lineH, r.h - bh))
       let rows = max(1, body.h div lineH)
       let charW = max(1, measureText(app.font, "0").w)
@@ -1757,46 +1844,86 @@ proc main() =
     if app.paletteActive:
       drawPalette(app, editorRect, lineH)
 
-    # --- header toolbar (drawn above the panes) + its [☰] menu ---------------
-    if gToolbar:
-      fillRect(rect(0, 0, screen.width, toolbarH), app.theme.tabBarBg)
+    # --- the header bar (drawn above the panes) + its [☰] menu ---------------
+    # Flat buttons that light up under the pointer, pill tabs (the current
+    # one filled, a close × on it and on the one hovered), round window
+    # controls: GNOME's header bar with Merenda's document tabs.
+    if toolbarH > 0:
+      let barBg = app.theme.tabBarBg
+      fillRect(rect(0, 0, screen.width, toolbarH), barBg)
       fillRect(rect(0, toolbarH - 1, screen.width, 1), app.theme.dividerColor)
-      for it in toolbarRects:
-        let hover = lastMouse.y < toolbarH and
-                    lastMouse.x >= it.r.x and lastMouse.x < it.r.x + it.r.w
-        let cbg = if hover: app.theme.chipActiveBg else: app.theme.chipBg
-        let cfg = if hover: app.theme.chipActiveFg else: app.theme.chipFg
-        fillRect(it.r, cbg)
-        case it.cmd
-        of "__menu__":                           # hamburger icon: three bars
-          let bx = it.r.x + it.r.w div 2 - 7
-          let by = it.r.y + it.r.h div 2 - 5
-          for k in 0 .. 2: fillRect(rect(bx, by + k * 5, 14, 2), cfg)
-        of "open-file":   drawOpenIcon(it.r, cfg)
-        of "save":        drawSaveIcon(it.r, cfg)
-        of "export":      drawExportIcon(it.r, cfg)
-        of "find":        drawFindIcon(it.r, cfg)
-        of "src-edit-block": drawEditIcon(it.r, cfg)
-        else:
-          let tw = measureText(app.font, it.label).w
-          discard drawText(app.font, it.r.x + (it.r.w - tw) div 2, it.r.y,
-                           it.label, cfg, cbg)
-      for bt in bufferTabRects:
-        let active = bt.idx == app.curBuf
-        let hover = lastMouse.y < toolbarH and
-                    lastMouse.x >= bt.r.x and lastMouse.x < bt.r.x + bt.r.w
-        let cbg = if active or hover: app.theme.chipActiveBg else: app.theme.chipBg
-        let cfg = if active or hover: app.theme.chipActiveFg else: app.theme.chipFg
-        fillRect(bt.r, cbg)
-        if active:   # fill the gap down to the buffer so the tab reads as part of it
-          fillRect(rect(bt.r.x, bt.r.y + bt.r.h, bt.r.w,
-                        toolbarH - (bt.r.y + bt.r.h)), cbg)
-        let nm = (if app.buffers[bt.idx].ed.changed: "*" else: "") & bufName(app.buffers[bt.idx])
-        discard drawText(app.font, bt.r.x + 2, bt.r.y,
-                         " " & fitText(app, nm, bt.r.w - bt.xr.w - 8) & " ", cfg, cbg)
-        fillRect(bt.xr, app.theme.closeBg)
-        discard drawText(boldFont, bt.xr.x + bt.xr.w div 3, bt.r.y, "X",
-                         color(255, 255, 255), app.theme.closeBg)
+      let hot = if lastMouse.y >= 0 and lastMouse.y < toolbarH:
+                  header.hitHeader(lastMouse.x, lastMouse.y)
+                else: HeaderItem(part: hpNone)
+      let textY = (toolbarH - uiLineH) div 2    # the bar's text: the UI font
+      var hasTabs = false
+      for it in header.items:
+        if it.part == hpTab: hasTabs = true
+      if not hasTabs and app.buffers.len > 0:
+        # no tabs: the document's name, centred, as a window title
+        let t = (if app.ed.changed: "*" else: "") &
+                bufName(app.buffers[clamp(app.curBuf, 0, app.buffers.high)])
+        let tw = measureText(uiBoldFont, t).w
+        let tx = max(header.tabsLeft, (screen.width - tw) div 2)
+        if tx + tw <= header.tabsRight:
+          discard drawText(uiBoldFont, tx, textY, t, app.theme.chipFg, barBg)
+      for it in header.items:
+        let isHot = hot.part == it.part and hot.r == it.r or
+                    (it.part == hpTab and hot.part == hpTabClose and hot.idx == it.idx)
+        case it.part
+        of hpButton, hpMenu, hpPrev, hpNext:
+          var bg = barBg
+          if isHot or (it.part == hpMenu and toolbarMenuOpen):
+            bg = app.theme.chipBg
+            fillRounded(it.r, 6, bg)
+          let fg = app.theme.chipFg
+          if it.part == hpMenu:                  # three bars
+            let bx = it.r.x + it.r.w div 2 - 7
+            let by = it.r.y + it.r.h div 2 - 5
+            for k in 0 .. 2: fillRect(rect(bx, by + k * 5, 14, 2), fg)
+          elif it.part in {hpPrev, hpNext}:
+            let lbl = if it.part == hpPrev: "◀" else: "▶"
+            let tw = measureText(uiFont, lbl).w
+            discard drawText(uiFont, it.r.x + (it.r.w - tw) div 2, textY, lbl, fg, bg)
+          else:
+            case it.cmd
+            of "open-file":   drawOpenIcon(it.r, fg)
+            of "save":        drawSaveIcon(it.r, fg)
+            of "export":      drawExportIcon(it.r, fg)
+            of "find":        drawFindIcon(it.r, fg)
+            of "src-edit-block": drawEditIcon(it.r, fg)
+            else:
+              var lbl = it.cmd
+              for (l, c) in tbBtns:
+                if c == it.cmd: lbl = l
+              let tw = measureText(uiFont, lbl).w
+              discard drawText(uiFont, it.r.x + (it.r.w - tw) div 2, textY, lbl, fg, bg)
+        of hpTab:
+          let active = it.idx == app.curBuf
+          var bg = barBg
+          if active: bg = app.theme.chipActiveBg
+          elif isHot: bg = app.theme.chipBg
+          if bg != barBg: fillRounded(it.r, 8, bg)
+          let fg = if active: app.theme.chipActiveFg else: app.theme.chipFg
+          let b = app.buffers[it.idx]
+          let nm = (if b.ed.changed: "*" else: "") & bufName(b)
+          let room = it.r.w - tabCloseW - 18
+          discard drawText(uiFont, it.r.x + 10, textY, fitText(uiFont, nm, room), fg, bg)
+          if active or isHot:
+            if hot.part == hpTabClose and hot.idx == it.idx:
+              fillRounded(it.closeR, it.closeR.w div 2, app.theme.closeBg)
+              drawCross(it.closeR, color(255, 255, 255), it.closeR.w div 2)
+            else:
+              drawCross(it.closeR, fg, it.closeR.w div 2)
+        of hpMinimize, hpMaximize, hpClose:
+          let bg = if isHot and it.part == hpClose: app.theme.closeBg
+                   elif isHot: blend(barBg, app.theme.chipFg, 22)
+                   else: blend(barBg, app.theme.chipFg, 12)  # GNOME's grey disc
+          let fg = if isHot and it.part == hpClose: color(255, 255, 255)
+                   else: app.theme.chipFg
+          fillRounded(it.r, it.r.w div 2, bg)
+          drawWindowControl(it.part, it.r, fg, isMaximized())
+        else: discard
       if toolbarMenuOpen and menuRects.len > 0:
         let m0 = menuRects[0].r
         let bh = (menuRects[^1].r.y + menuRects[^1].r.h) - m0.y
@@ -1826,9 +1953,11 @@ proc main() =
     if startupHooksPending and not configNotStarted and not configPending():
       startupHooksPending = false
       app.runHooks("startup")              # once, with the config's hooks in
+      agendaAtStartup(app)                 # gAgendaDir set: the agenda, not the welcome
       needRedraw = true
 
   stopControl()                          # a real quit: drop instances/<pid>
+  menubarStop()
   for t in app.terminals.mitems: closePty(t.pty)
   for s in app.sessions.values: closeSession(s)
   closeFont(font)

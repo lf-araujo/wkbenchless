@@ -3,6 +3,10 @@
 
 import coords
 
+const FramelessResizeBorder* = 6
+  ## px inside a frameless window's edge that resize it (corners: three times
+  ## that along each side). Drivers show the resize cursor over this band.
+
 type
   Color* = object
     r*, g*, b*, a*: uint8
@@ -46,6 +50,19 @@ type
                           ## the platform already accounts for the display's
                           ## density; 200 means the app draws twice as large.
     fullScreen*: bool
+    frameless*: bool      ## asked: no title bar or borders from the system,
+                          ## the app draws its own (a header bar). The driver
+                          ## leaves it true only if it honoured it.
+
+  WindowOp* = enum
+    ## What an app with its own header bar asks of the window system.
+    woMove,             ## start a move, the pointer held (a press on the bar)
+    woResize,           ## start a resize from `edge`
+    woMinimize, woToggleMaximize, woClose,
+    woMenu              ## the window menu (a right click on the bar)
+  ResizeEdge* = enum
+    reLeft, reRight, reTop, reBottom,
+    reTopLeft, reTopRight, reBottomLeft, reBottomRight
 
   CursorKind* = enum
     curDefault, curArrow, curIbeam, curWait,
@@ -67,6 +84,9 @@ type
     restoreState*: proc () {.nimcall.}
     setClipRect*: proc (r: Rect) {.nimcall.}
     setCursor*: proc (c: CursorKind) {.nimcall.}
+    windowOp*: proc (op: WindowOp; edge: ResizeEdge): bool {.nimcall.}
+      ## Do `op` on the window; false when this driver cannot. nil = none.
+    isMaximized*: proc (): bool {.nimcall.}
     setWindowTitle*: proc (title: string) {.nimcall.}
       ## What the window says it is *showing* -- a document name, typically,
       ## and it changes as often as that does. What it says it *is* is
@@ -199,7 +219,7 @@ const
 
 # Convenience wrappers
 proc createWindow*(requestedW, requestedH: int; fullScreen = false;
-                   icon: openArray[uint32] = []): ScreenLayout =
+                   icon: openArray[uint32] = []; frameless = false): ScreenLayout =
   ## The defaults are what a driver that knows nothing about display density
   ## reports, so a driver only has to write back what it actually knows.
   ##
@@ -222,9 +242,12 @@ proc createWindow*(requestedW, requestedH: int; fullScreen = false;
   ## for the desktops and the moments where no entry is installed to look up.
   result = ScreenLayout(width: requestedW, height: requestedH,
                         scaleX: 1, scaleY: 1, uiScale: 100,
-                        fullScreen: fullScreen)
+                        fullScreen: fullScreen, frameless: frameless)
   windowRelays.createWindow(result,
     if icon.len > 0: cast[pointer](unsafeAddr icon[0]) else: nil, icon.len)
+  # a driver with no window operations cannot honour it: a frameless window
+  # nobody can move, resize or close
+  if windowRelays.windowOp == nil: result.frameless = false
 
 proc getWindowLayout*(): ScreenLayout =
   ## The current size and scale. Worth re-reading after the window moved to
@@ -242,6 +265,12 @@ proc restoreState*() = windowRelays.restoreState()
 proc setClipRect*(r: Rect) = windowRelays.setClipRect(r)
 proc setCursor*(c: CursorKind) = windowRelays.setCursor(c)
 proc setWindowTitle*(title: string) = windowRelays.setWindowTitle(title)
+proc windowOp*(op: WindowOp; edge = reBottomRight): bool =
+  ## Move, resize, minimize, maximize, close the window or open its menu, for
+  ## an app drawing its own header bar. false: not supported here.
+  windowRelays.windowOp != nil and windowRelays.windowOp(op, edge)
+proc isMaximized*(): bool =
+  windowRelays.isMaximized != nil and windowRelays.isMaximized()
 
 type
   StyledSlot = object

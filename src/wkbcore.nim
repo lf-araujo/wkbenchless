@@ -228,6 +228,8 @@ var
                                            ## toolbar (click to switch, [x] to close)
   gToolbar* = true                         ## show the top bar (icons, buffer tabs,
                                            ## [☰]); M-x toggle-toolbar hides it all
+  gHeaderBar* = false                      ## the top bar is the window's title bar
+                                           ## (no system frame): set at start
                                            ## 0 = use each image's native size
   gLatexDpi* = 140                         ## dvipng resolution for M-x latex-preview
                                            ## math images (higher = larger/crisper)
@@ -1267,6 +1269,9 @@ proc runLine*(app: var App) =
 proc saveCmd*(app: var App) =
   ## Save the buffer to its file. A buffer with no file asks for a path
   ## (as save-as does).
+  if app.filePath.len > 1 and app.filePath[0] == '*' and app.filePath[^1] == '*':
+    app.msg = app.filePath & " is a view, not a file: nothing to save"
+    return
   if app.filePath.len > 0:
     app.ed.saveToFile(app.filePath); app.ed.markSaved()
     app.syncActive()                       # write the cleared dirty flag back into the
@@ -2732,9 +2737,21 @@ proc toggleBufferTabs*(app: var App) =
   setState("bufferTabs", $gBufferTabs)      # remember across restarts
   app.msg = "buffer tabs: " & (if gBufferTabs: "on" else: "off")
 
+proc toggleHeaderBar*(app: var App) =
+  ## Switch between the header bar (the editor draws the window's title bar,
+  ## GNOME style, with its buttons, tabs and window controls) and the system's
+  ## title bar above the editor's toolbar. Takes effect at the next start.
+  let on = gState.getOrDefault("headerBar", "true") != "false"
+  setState("headerBar", $(not on))
+  app.msg = "header bar: " & (if on: "off" else: "on") & " at the next start"
+
 proc toggleToolbar*(app: var App) =
   ## Show/hide the whole top bar -- icons, buffer tabs, [☰] -- for a minimal
-  ## window. Everything on it stays reachable from M-x.
+  ## window. Everything on it stays reachable from M-x. With the header bar
+  ## (no system title bar) it stays: it is what moves and closes the window.
+  if gHeaderBar and gToolbar:
+    app.msg = "toolbar: it is the window's title bar here -- M-x toggle-header-bar, then restart"
+    return
   gToolbar = not gToolbar
   setState("toolbar", $gToolbar)            # remember across restarts
   app.msg = "toolbar: " & (if gToolbar: "on" else: "off -- M-x toggle-toolbar brings it back")
@@ -3701,6 +3718,7 @@ proc reloadConfig*(app: var App) =
 
 # -- terminal / panel ------------------------------------------------------
 var gTerminalDir*: string   ## config override for the terminal cwd ("" = auto)
+var gAgendaDir*: string     ## the project folder the agenda scans ("" = no agenda)
 
 proc projectRoot*(app: App): string =
   ## The nearest ancestor of the current file that contains .git (else the
@@ -4008,6 +4026,7 @@ proc registerBuiltins*() =
   defcommand("ghost-dismiss", "Dismiss the inline (ghost-text) completion", ghostDismiss)
   defcommand("toggle-src-edit", "Toggle objects/help (src-edit)", toggleSrcEdit)
   defcommand("toggle-buffer-tabs", "Show/hide buffer tabs in the toolbar", toggleBufferTabs)
+  defcommand("toggle-header-bar", "Window: header bar or the system title bar (next start)", toggleHeaderBar)
   defcommand("toggle-toolbar", "Show/hide the top bar (icons, tabs, menu) for a minimal window", toggleToolbar)
   defcommand("src-edit-block", "Src-edit: this block (org-edit-special)", srcEditBlock)
   defcommand("src-edit-session", "Src-edit: tangle this session's blocks", srcEditSession)
