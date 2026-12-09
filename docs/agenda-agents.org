@@ -1,0 +1,262 @@
+#+title: Agenda agents: 3code in front, Claude for the hard part
+#+date: 2026-12-09
+
+* The idea
+
+The agenda already lists every open TODO of a repository or of the project
+folder. This design lets an agenda item be *dispatched* to an agent from
+the editor, unattended, at as little cost in paid tokens as possible:
+
+- *3code* runs on a free OpenAI-compatible endpoint, so its tokens cost
+  nothing. It does the cheap but wordy work: reading the repo, triage,
+  the easy items themselves, writing the brief, checking the result.
+- *Claude* (=claude -p=) is paid. It sees only the hard part of a task,
+  from a short, precise brief, under a turn and dollar cap.
+- *The editor* does the plumbing in plain code: it turns an item into a
+  prompt, isolates the run, launches it as a job and writes the outcome
+  back into the org file. No model ever decides how to do the plumbing.
+
+* Why it was slow before, and what that rules out
+
+Asked in a 3code chat to "run claude -p over the agenda items", 3code had
+to find out, every time, where the agenda lives, how an item is written,
+how =claude -p= behaves and what to hand it. That is all fixed knowledge,
+so here it is either code (the editor) or a fixed procedure (a skill file),
+never something an agent rediscovers.
+
+** Not a library
+
+Linking 3code into the editor (=import threecode=) would buy nothing the
+command line does not already give:
+
+- its exported procs (=runTurns=, =Profile=, =messages: JsonNode=) are the
+  internals of its terminal REPL, unversioned and tied to =ttty=;
+- 3code 0.8 has everything this needs as a CLI: a prompt runs once and
+  exits, =-r ID= resumes a session, the bash sandbox is on by default,
+  skills load from =~/.config/3code/skills=, and =3CODE.md= is read;
+- a process is what the editor's job system already handles well: async,
+  output streamed to the panel, =ctl interrupt=, and a crashed agent
+  cannot take the editor down.
+
+Both agents stay command-line programs.
+
+* Roles
+
+| who                   | paid | does                                                          |
+|-----------------------+------+---------------------------------------------------------------|
+| the editor            | --   | packet, worktree, job, budget enforcement, write-back          |
+| 3code (free model)    | no   | explore, decide, do easy items, write the brief, check        |
+| =claude -p=           | yes  | the hard part only, from the brief, inside its caps           |
+
+* The flow for one item
+
+1. *Dispatch.* =agenda-dispatch= on an item line in =*agenda*= (key and
+   M-x). The editor:
+   - creates a git worktree =.wkb-agents/<slug>= on branch =agenda/<slug>=
+     (the slug comes from the item's title);
+   - builds the *packet* (below);
+   - queues =3code "<packet>"= in the bash session =agent-<repo>=, with the
+     worktree as the working directory.
+2. *3code works the item* by the fixed procedure in the skill file
+   =task-agenda-item.md= (below): it does the item itself, or hands the
+   hard part to Claude through =wkbenchless ctl delegate=.
+3. *3code checks* the outcome with the item's check command.
+4. *3code reports* in a fixed format on its last lines.
+5. *The editor writes back*: a log drawer under the heading, the keyword
+   moved to =REVIEW=, the diff shown in the diff pane.
+
+Runs in one repository go one after another (FIFO, one session per repo);
+different repositories run in parallel. Everything the job system offers
+works unchanged: =ctl jobs=, =status=, =wait=, =interrupt=.
+
+* The packet (editor -> 3code)
+
+Built by code from the =AgendaItem= the scanner already has (file, line,
+keyword, priority, title, tags, dates, =code=) plus the heading's body:
+
+#+begin_example
+AGENDA ITEM  (follow skill task-agenda-item.md)
+item:     ** TODO [#B] Header bar: double-click does not maximize :ui:
+file:     src/wkbenchless.nim:1388          (repo root: /home/.../wkbenchless)
+worktree: /home/.../wkbenchless/.wkb-agents/header-bar-double-click
+branch:   agenda/header-bar-double-click
+check:    nim c -r --hints:off src/test_headerbar.nim
+budget:   claude $0.50, 8 turns, 1 resume
+body:
+  <the heading's text, up to the next heading, at most ~60 lines>
+#+end_example
+
+The repo's =3CODE.md= / =CLAUDE.md= are read by the agents themselves, so
+the packet does not repeat them.
+
+Per-item overrides are heading properties:
+
+| property    | default                       | meaning                                 |
+|-------------+-------------------------------+-----------------------------------------|
+| =:AGENT:=   | =3code=                       | =3code= (may delegate), =claude= (direct), =none= |
+| =:MODEL:=   | =sonnet=                      | the Claude model for =delegate=         |
+| =:BUDGET:=  | =0.50=                        | dollars per item, all delegations       |
+| =:CHECK:=   | the project's default check   | the command that says "done"            |
+
+A =TODO= comment in code (=code: true= items) has no heading to hold
+properties or a log: it uses the defaults, and its log goes to
+=.wkb-agents/log.org= instead.
+
+* The 3code skill: =task-agenda-item.md=
+
+Installed to =~/.config/3code/skills/=. Short, imperative, no choices left
+open. Draft:
+
+#+begin_example
+# Working an agenda item
+
+You were given an AGENDA ITEM packet. Work only in its worktree.
+
+1. Orient: read the item's file around its line and what it calls. No
+   repo-wide tour.
+2. Decide:
+   - DO IT YOURSELF when the change is local (one or two files), mechanical,
+     and the check can verify it.
+   - DELEGATE when it needs a design across modules, or two of your own
+     attempts failed, or the check fails in a way you cannot explain.
+3. To delegate, write a brief (format below) to brief.md and run
+     wkbenchless ctl delegate < brief.md
+   Do not call `claude` yourself. One delegation per item, plus at most
+   one `wkbenchless ctl delegate --resume <id>` with the check's failure.
+4. Run the check. Do not commit; leave the changes in the worktree.
+5. End with exactly these lines:
+     STATUS: done | review | blocked
+     SUMMARY: <one line>
+     DELEGATED: <claude session id> | none
+
+Brief format:
+  GOAL: <one sentence>
+  FILES: <path:from-to>, ...       (exactly what to read; nothing else)
+  FOUND: <what you already established, with line numbers>
+  CONSTRAINTS: <style rules, what must not change>
+  DONE WHEN: <the check command> passes
+#+end_example
+
+The brief is where Claude's tokens are saved: 3code has already paid (for
+free) for the exploration, and hands Claude file ranges and findings
+instead of a repository.
+
+* =wkbenchless ctl delegate= (3code -> Claude)
+
+A =ctl= verb, not a script, so that the editor -- not the free model --
+holds the limits and records every paid call.
+
+#+begin_example
+wkbenchless ctl delegate [--resume <id>] < brief.md
+#+end_example
+
+The editor knows which item the caller belongs to from the job that runs
+it (the worktree is the working directory; the job id is in the
+environment), so it takes the model, the turn cap and the budget from the
+item, never from the command line. It runs, in the worktree:
+
+#+begin_example
+claude -p --output-format json \
+  --model <:MODEL:> --max-turns <turns> --max-budget-usd <remaining budget> \
+  --permission-mode acceptEdits --allowedTools <edit, read, the check> \
+  --append-system-prompt "Work from the brief. Read only the files it names
+                          unless that proves impossible; say so if it does." \
+  [--resume <id>]  < brief.md
+#+end_example
+
+and answers 3code with a short report instead of Claude's whole output:
+
+#+begin_example
+delegate: ok            (or: failed / over budget / no budget left)
+session:  0b7c...       cost: $0.21 (item total $0.21 of $0.50)   turns: 5
+changed:  src/wkbheaderbar.nim | 54 +++  src/wkbenchless.nim | 16 +-
+result:   <Claude's final text, shortened to ~40 lines>
+#+end_example
+
+Every call is appended to the item's log (below), so the cost of each item
+and of the whole agenda is known.
+
+* Write-back (editor -> org file)
+
+When the 3code job ends, the editor reads its last lines (=STATUS:=,
+=SUMMARY:=, =DELEGATED:=) and, under the item's heading:
+
+#+begin_example
+** REVIEW [#B] Header bar: double-click does not maximize :ui:
+:AGENT_LOG:
+- [2026-12-09 Tue 10:14] review: drag is deferred until motion; double-click detected in the app
+  branch agenda/header-bar-double-click, 3code 20261209T101402,
+  claude 0b7c... ($0.21, 5 turns), check passed
+:END:
+#+end_example
+
+- the keyword goes to =REVIEW= on =done= / =review=, and stays (with the log
+  line) on =blocked=; an agent never sets =DONE=, the user does;
+- the worktree's =git diff= opens in the diff pane;
+- the 3code and Claude session ids make a follow-up dispatch a resume
+  (=3code -r=, =delegate --resume=) instead of a fresh start.
+
+If 3code ends without the status lines (crash, interrupt, a model that
+ignored the format), the item gets a =blocked= log line with the job's last
+output, and nothing else changes.
+
+* Safety
+
+- Every run happens in its own worktree on its own branch, never in the
+  user's working copy; nothing is committed or merged by an agent.
+- 3code keeps its bash sandbox; Claude gets =--allowedTools= limited to
+  editing, reading and the check command.
+- The budget is per item, enforced by the editor in =delegate=; an item
+  out of budget gets =delegate: no budget left= and 3code must report
+  =blocked=.
+- =ctl interrupt= stops a run; =agenda-dispatch= on a running item says so
+  instead of starting a second one.
+
+* Phases
+
+** Phase 1: =ctl delegate= and the skill, by hand
+
+- the =delegate= verb (=src/wkbagent.nim=), with the caps passed as flags
+  while there is no item to read them from;
+- =task-agenda-item.md= in =~/.config/3code/skills/=;
+- tried from 3code in the editor's terminal on two or three real TODOs.
+
+Done when: a delegated item comes back with a passing check, and the cost
+per delegation is known from real runs. This phase does not touch
+=wkbagenda.nim=.
+
+** Phase 2: =agenda-dispatch=
+
+- packet, worktree, the 3code job, the status-line parser and the
+  write-back (=src/wkbagenda.nim=);
+- the item's properties feed =delegate=.
+
+Done when: one key on an agenda item ends, unattended, with a log drawer,
+=REVIEW=, and the diff in the diff pane.
+
+** Phase 3: batches and follow-ups
+
+- dispatch every item tagged =:agent:= at once (queued per repo);
+- a follow-up dispatch resumes the item's sessions with the user's note;
+- the agenda shows each item's state (queued / running / review /
+  blocked) and the total cost.
+
+* To check in phase 1
+
+- whether 3code's sandbox lets =wkbenchless ctl= reach the editor's
+  control socket (=WKB_CTL_PORT=); if not, =delegate= needs a sandbox
+  exception or 3code's =--no-sandbox= inside the worktree;
+- the exact fields of =claude -p --output-format json= used for the report
+  (result text, session id, cost, turns, error flag);
+- which =--allowedTools= set lets Claude edit and run the check without a
+  permission prompt in =-p= mode;
+- whether free models follow the skill's procedure and end with the
+  status lines reliably; if one does not, the skill gets shorter, not
+  longer.
+
+* Decisions taken (change here if wrong)
+
+- =delegate= is a =ctl= verb so the editor enforces the caps.
+- Claude defaults to Sonnet; =:MODEL:= overrides per item.
+- Agents leave items in =REVIEW=; only the user sets =DONE=.
+- One worktree per item, never the working copy.
