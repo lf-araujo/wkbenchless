@@ -14,7 +14,9 @@ import wkbextensions
 import wkbagent           # agent verbs: symbols, find-symbol, check, build, nim-run ...
 import wkbpkg             # package manager: channels, package-install / -remove / ...
 import wkbnativeconfig     # config.nim, compiled to a cached library
-when defined(wkbVmConfig): import wkbvmconfig   # its fallback where it cannot be compiled
+when defined(wkbVmConfig):
+  import wkbvmconfig   # its fallback where it cannot be compiled
+  import wkbnimvm      # `nim-vm`: a nimteractive block in the VM (no libtcc)
 when defined(wkbNimc): import wkbnimc   # `config-build`: Nim + libtcc inside the editor
 import wkbdesktop
 import wkbheaderbar      # the header bar: layout and hit-testing
@@ -878,9 +880,26 @@ proc main() =
     when defined(wkbNimc):
       if params.len > 0 and params[0] == "config-build":  # compile config.nim, in-process
         quit(runConfigBuild(params[1 .. ^1]))
-    if params.len > 0 and params[0] == "nim-host":    # warm `nimteractive` session
+      if params.len > 0 and params[0] == "nim-build":     # a nimteractive block, in-process
+        quit(runConfigBuild(params[1 .. ^1], session = true))
+    else:
+      if params.len > 0 and params[0] in ["config-build", "nim-build"]:
+        # built without the compiler sources: say so (exit 3: "the tool, not
+        # the program"), never fall through to opening a window
+        stderr.writeLine "Error: this wkbenchless was built without its Nim compiler"
+        quit(3)
+    when defined(wkbVmConfig):
+      if params.len > 0 and params[0] == "nim-vm":        # ... in Nim's VM (no libtcc)
+        quit(runNimVm(params[1 .. ^1]))
+    else:
+      if params.len > 0 and params[0] == "nim-vm":
+        echo "\n\x01WKB_NIM_VM_ERROR\x01this wkbenchless was built without Nim's VM"
+        quit(1)
+    if params.len > 0 and params[0] == "nim-doctor":  # can this editor run Nim? (CI, users)
+      quit(nimDoctor(params[1 .. ^1]))
+    if params.len > 0 and params[0] == "nim-host":    # warm `nim` / `nimteractive` session
       autoBuild = true            # its first use builds the warm compiler (us, warmnim-build)
-      quit(nimHost())
+      quit(nimHost(params[1 .. ^1]))
     if params.len > 0 and params[0] == "warmnim-build":   # build the warm Nim compiler (background)
       quit(buildWarmnim())
     if params.len > 0 and params[0] == "install-desktop":   # icon + launcher (Linux)

@@ -106,18 +106,44 @@ jobs:
           nim c -d:release -d:danger --opt:size $GUI \
             -o:wkbenchless${{ matrix.config.exe }} src/wkbenchless.nim
 
-      # ── Name the binary by platform (shipped as-is, no archive) ────────────
-      - name: Name the artifact
+      # ── The built-in Nim: libtcc beside the binary ─────────────────────────
+      # TinyCC (pinned, LGPL: its own library, never linked in) in ./tcc, the
+      # folder the editor looks in; nim-doctor compiles, loads and runs a
+      # block with it before anything ships.
+      - name: Built-in Nim (libtcc)
         run: |
-          ASSET="wkbenchless_${{ matrix.config.label }}${{ matrix.config.exe }}"
-          cp "wkbenchless${{ matrix.config.exe }}" "$ASSET"
-          echo "ASSET=$ASSET" >> $GITHUB_ENV
+          set -e
+          scripts/build-tcc.sh .
+          ./wkbenchless${{ matrix.config.exe }} nim-doctor
+
+      # ── Name the assets by platform ────────────────────────────────────────
+      # The bare binary (as before: runs on its own, nimteractive then falls
+      # back to Nim's VM) and an archive with tcc/ beside it (the full
+      # built-in Nim: C imports, native code).
+      - name: Name the artifacts
+        run: |
+          set -e
+          L="${{ matrix.config.label }}"; X="${{ matrix.config.exe }}"
+          cp "wkbenchless$X" "wkbenchless_$L$X"
+          mkdir -p "pkg/wkbenchless"
+          cp "wkbenchless$X" "pkg/wkbenchless/"
+          cp -R tcc "pkg/wkbenchless/tcc"
+          if [ -n "$X" ]; then
+            (cd pkg && 7z a -tzip "../wkbenchless_$L.zip" wkbenchless >/dev/null)
+            echo "ARCHIVE=wkbenchless_$L.zip" >> $GITHUB_ENV
+          else
+            tar -C pkg -czf "wkbenchless_$L.tar.gz" wkbenchless
+            echo "ARCHIVE=wkbenchless_$L.tar.gz" >> $GITHUB_ENV
+          fi
+          echo "ASSET=wkbenchless_$L$X" >> $GITHUB_ENV
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.config.label }}
-          path: ${{ env.ASSET }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ARCHIVE }}
           retention-days: 1
 
   release:

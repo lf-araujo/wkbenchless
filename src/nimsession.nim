@@ -13,6 +13,13 @@
 ## that redeclares a name hot-reloads (the old entry is dropped, see
 ## withoutShadowed). This replaced an earlier NimScript-VM design that had no
 ## FFI (so it could never import datamancer/arraymancer/fastsem-style packages).
+##
+## Two engines compile it (`gEngine`): `enSystem` -- the `nim` on the PATH
+## (and its warm compiler), what a `#+begin_src nim` block runs on -- and
+## `enBuiltin` -- the editor's own compiler with libtcc (`wkbenchless
+## nim-build`, wkbnimc), what a `nimteractive` block runs on, with nothing
+## installed. Where libtcc cannot be used, the built-in engine runs the same
+## program in Nim's VM instead (`wkbenchless nim-vm`): no C there, but Nim.
 
 import std/[dynlib, os, osproc, sha1, algorithm, strutils, sequtils]
 import warmnimbuild        # the warm compiler: a session's imports analysed once
@@ -33,9 +40,31 @@ else:
 
 # ---- cache keys / compile ---------------------------------------------------
 
+type
+  Engine* = enum
+    enSystem    ## the `nim` on the PATH
+    enBuiltin   ## the editor's compiler + libtcc; Nim's VM without libtcc
+
+const
+  VmErrorMarker* = "\x01WKB_NIM_VM_ERROR\x01"
+    ## ends `nim-vm`'s output when the program failed (wkbnimvm)
+  ToolFailureExit = 3
+    ## `nim-build`'s exit code when libtcc, not the program, failed (wkbnimc)
+
+var
+  gEngine* = enSystem
+  gInVm = false        ## the built-in engine fell back to the VM (no libtcc)
+  gNotice = ""         ## said once, before the next block's output
+
+proc takeNotice*(): string =
+  ## A one-time note for the user (the VM fallback), "" when there is none.
+  result = gNotice
+  gNotice = ""
+
 proc cacheDir(): string = getCacheDir() / "wkbenchless" / "nim-sessions"
 
 proc nimVersion(): string =
+  if gEngine == enBuiltin: return "builtin " & NimVersion
   let (output, _) = execCmdEx("nim --version")
   result = output.splitLines()[0]
 
@@ -68,6 +97,16 @@ proc compileToLib(key, source, tag: string): tuple[soPath: string, err: string] 
   let srcPath = dir / (tag & ".nim")
   let soPath = dir / (tag & libExt)
   writeFile(srcPath, source)
+  if gEngine == enBuiltin:
+    # the editor's compiler, in a child (its global state starts fresh)
+    let (output, code) = execCmdEx(quoteShell(getAppFilename()) & " nim-build " &
+      quoteShell(srcPath) & " " & quoteShell(soPath) & " " & quoteShell(nimcacheDir(key)))
+    if code == ToolFailureExit: return ("", VmErrorMarker)    # no libtcc: the VM
+    if code != 0: return ("", output.strip.replace("Error: ", ""))
+    return (soPath, "")
+  if findExe("nim").len == 0:
+    return ("", "no `nim` on the PATH: a `nim` block runs the system's Nim. " &
+                "A `nimteractive` block runs the one built into wkbenchless.")
   let (handled, warmErr) = gWarm.compile(key, nimcacheDir(key), srcPath, soPath, libFlags)
   if handled:
     return (if warmErr.len > 0: ("", warmErr) else: (soPath, ""))
@@ -179,8 +218,27 @@ proc runLib(soPath: string): tuple[stdout: string, err: string] =
   try: removeFile(capPath) except OSError: discard
   result = (captured.strip(leading = false), runErr)
 
+proc runVm(key, script, tag: string): tuple[stdout: string, err: string] =
+  ## The program in Nim's VM (`wkbenchless nim-vm`): output, then the error
+  ## after `VmErrorMarker` if it failed.
+  let dir = tmpDir(key)
+  createDir(dir)
+  let srcPath = dir / (tag & ".nim")
+  writeFile(srcPath, script)
+  let (output, _) = execCmdEx(quoteShell(getAppFilename()) & " nim-vm " & quoteShell(srcPath))
+  try: removeFile(srcPath) except OSError: discard
+  let m = output.find(VmErrorMarker)
+  if m >= 0: ("", output[m + VmErrorMarker.len .. ^1].strip)
+  else: (output, "")
+
 proc evalRaw(s: Session, script, tag: string): tuple[stdout: string, err: string] =
+  if gInVm: return runVm(s.key, script, tag)
   let (soPath, compileErr) = compileToLib(s.key, script, tag)
+  if compileErr == VmErrorMarker:
+    gInVm = true
+    gNotice = "(libtcc not found: nimteractive runs in Nim's VM -- no C " &
+      "imports; a `nim` block uses the system's Nim)"
+    return runVm(s.key, script, tag)
   if compileErr != "": return ("", compileErr)
   result = runLib(soPath)
   removeFile(soPath)
@@ -207,8 +265,10 @@ proc wrapGuarded(code: string): string =
   if imports.len > 0: result &= imports.join("\n") & "\n"
   result &= "echo \"" & BeginMarker & "\"\n"
   result &= "try:\n" & indent(body.join("\n"), 2) &
-    "\nexcept CatchableError, Defect:\n" &
-    "  echo \"" & RuntimeErrorMarker & "\", getCurrentExceptionMsg()\n"
+    "\nexcept CatchableError as e:\n" &       # `as e`, not getCurrentExceptionMsg:
+    "  echo \"" & RuntimeErrorMarker & "\", e.msg\n" &   # the VM has only this
+    "except Defect as e:\n" &
+    "  echo \"" & RuntimeErrorMarker & "\", e.msg\n"
   result &= "echo \"" & EndMarker & "\""
 
 proc runGuarded(s: Session; prefix, code, tag: string): tuple[stdout: string, err: string] =
@@ -291,7 +351,7 @@ proc loaderCode(s: Session; key, code: string; names: seq[(string, bool)]): stri
   let f = s.cacheFile(key)
   result = (if imps.len > 0: imps & "\n" else: "") & "import std/[os, json, jsonutils]\n" &
     "proc wkbCached_" & key & "(): auto =\n" & indent(body, 2) & "\n  " & tupleOf(names) & "\n" &
-    "let wkbCacheV_" & key & " = (if fileExists(" & f.escape & "): parseFile(" & f.escape &
+    "let wkbCacheV_" & key & " = (if fileExists(" & f.escape & "): parseJson(readFile(" & f.escape & ")" &
     ").jsonTo(typeof(wkbCached_" & key & "())) else: wkbCached_" & key & "())\n"
   for (n, isVar) in names:
     result.add (if isVar: "var " else: "let ") & n & " = wkbCacheV_" & key & "." & n & "\n"
@@ -299,7 +359,9 @@ proc loaderCode(s: Session; key, code: string; names: seq[(string, bool)]): stri
 proc saverCode(s: Session; key, code: string; names: seq[(string, bool)]): string =
   ## The block's first run: as written, then its values saved.
   let f = s.cacheFile(key)
-  code & "\nimport std/[os, json, jsonutils]\ncreateDir(" & f.parentDir.escape & ")\n" &
+  # (NimScript, the VM fallback, spells createDir mkDir)
+  code & "\nimport std/[os, json, jsonutils]\nwhen defined(nimscript): mkDir(" & f.parentDir.escape &
+    ")\nelse: createDir(" & f.parentDir.escape & ")\n" &
     "writeFile(" & f.escape & ", $" & tupleOf(names) & ".toJson)"
 
 proc evalCached(s: Session; key, code: string; rerun: bool): tuple[stdout: string, err: string] =

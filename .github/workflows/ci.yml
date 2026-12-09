@@ -79,6 +79,16 @@ jobs:
           nim c -d:release --hints:off $GUI \
             -o:wkbenchless${{ matrix.config.exe }} src/wkbenchless.nim
 
+      # The built-in Nim: libtcc (TinyCC, pinned) built into ./tcc beside the
+      # binary, the layout releases ship; nim-doctor then compiles, loads and
+      # runs a block (plain Nim and C) with it -- what a `nimteractive` block
+      # does with nothing else installed.
+      - name: Built-in Nim (libtcc)
+        run: |
+          set -e
+          scripts/build-tcc.sh .
+          ./wkbenchless${{ matrix.config.exe }} nim-doctor
+
       # Unit tests. Each skips what needs a tool the runner lacks (R, pandoc,
       # bash). Windows runs the ones that need no POSIX shell; the session
       # tests drive bash REPLs over a PTY. Manual integration tools
@@ -94,7 +104,7 @@ jobs:
             tests="$tests test_async_session test_nimcache test_nativeconfig test_ssh_reconnect
                    test_pandoc_ast test_pkgmeta test_pkgmgr test_ptysize
                    test_synedit_render test_vmconfig test_vterm test_wkbmatter
-                   test_agenda"
+                   test_agenda test_nim_engines test_delegate"
           fi
           failed=""
           for t in $tests; do

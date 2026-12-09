@@ -27,6 +27,15 @@ sessions or terminals*.
   bottom pane is a live terminal — type at it interactively /and/ run blocks
   against the same process (shared state). ~C-c s~ cycles sessions/terminals,
   ~C-c k~ opens a bash session.
+- *Nim, built in*: a ~#+begin_src nimteractive~ block runs Nim with nothing
+  installed -- the editor carries Nim's compiler and standard library, and
+  [[https://github.com/TinyCC/tinycc][TinyCC]]'s libtcc (in ~tcc/~ beside the binary, in the release archives)
+  compiles the C, so ~importc~, ~{.compile.}~, ~{.passC.}~ / ~{.passL.}~ and
+  ~dynlib~ libraries work. Without libtcc it runs in Nim's VM (plain Nim, no
+  C). A ~#+begin_src nim~ block uses the ~nim~ on your PATH instead (C++,
+  optimised builds, the project's own packages). Both are sessions: values
+  carry over from block to block, and ~:cache yes~ keeps a block's values
+  across restarts. ~wkbenchless nim-doctor~ says what this machine can do.
 - *Embedded terminal*: ~M-t~ opens a bash terminal in the bottom pane. A
   built-in *VT/ANSI screen emulator* renders cursor-addressed TUIs — ~top~,
   ~htop~, ~vim~ — correctly, with colors, mouse text-selection (drag to copy),
@@ -127,8 +136,9 @@ stays active; a command that raises shows its error there too.
 *No toolchain needed.* The editor carries Nim's compiler and standard library
 and compiles the config itself, with [[https://repo.or.cz/tinycc.git][libtcc]] (the
 Tiny C Compiler as a library) doing the C. It looks for ~libtcc~ beside the
-binary, in ~~/.local/lib~, the system library folders or ~WKB_LIBTCC~; tinycc
-builds with ~./configure --prefix=$HOME/.local && make && make install~. Without
+binary (~tcc/~, as the release archives ship it), in ~~/.local/lib~, the
+system library folders or ~WKB_LIBTCC~; ~scripts/build-tcc.sh~ builds the
+pinned TinyCC into ~./tcc~ (~WKB_NO_TCC=1~ ignores it). Without
 libtcc it uses ~nim~ from your PATH (~WKB_NIM~ picks one); with neither, the
 config runs in Nim's VM inside the editor, which costs a second or more at
 each start (more for each stdlib module it imports).

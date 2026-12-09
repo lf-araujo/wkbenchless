@@ -1,0 +1,72 @@
+#+title: wkbenchless as a Nim machine
+#+date: 2026-12-09
+
+* Goal
+
+Run arbitrary Nim from an org document with nothing installed, and ship the
+editor so that agents can change its source and open pull requests.
+
+* Decisions
+
+- Two block languages, two engines, one session machinery (=nimsession=: the
+  session replays imports, procs and history as one program, compiles it to
+  a shared library, loads it, captures stdout):
+  | block          | engine                                   | needs                     |
+  |----------------+------------------------------------------+---------------------------|
+  | =nim=          | the system =nim c= (+ its warm compiler)   | Nim + a C compiler        |
+  | =nimteractive= | the editor's compiler + libtcc (=wkbnimc=) | nothing (libtcc ships)    |
+  |                | -> Nim's VM where libtcc is unusable      | nothing                   |
+- The VM stays: it is what a user without libtcc (or without the C headers
+  tcc reads) still gets, for blocks and for =config.nim=.
+- No runtime toolchain download. The toolchain is a build/CI matter.
+- libtcc ships with the editor on Linux, Windows and macOS: TinyCC's =mob=
+  branch at a pinned commit (no release since 0.9.27, 2017; Apple Silicon is
+  only on =mob=), LGPL, so its own library beside the binary.
+
+* Phases 1-2: what was built
+
+- =wkbenchless nim-host --engine:system|builtin=: one host, two engines;
+  registered as the =nim= and =nimteractive= REPLs (=src/wkbagent.nim=).
+  =ctl nim-run= uses =nim= when there is one, else =nimteractive=.
+- =wkbenchless nim-build=: =wkbnimc= in session mode -- NimMain kept (the
+  library runs its top level as it loads), =-d:ssl=; a program's
+  =-D= / =-U= / =-I= (=passC=) and =-l= / =-L= (=passL=) reach tcc from Nim's
+  build file (=cFlags=). The compiler's errors now reach the user (it may
+  quit the process before the old message was printed).
+- =wkbenchless nim-vm=: the same program in Nim's VM, set up the way a .nims
+  file is (=scriptconfig.setupVM=, =nimscript= + =nimconfig=), so std/os,
+  std/math, json ... work as far as NimScript has them. A =nimteractive=
+  session falls back to it once, and says so in the next block's output.
+- The embedded stdlib carries =stdlib.nimble=: without it the modules were
+  not package =stdlib=, and the VM's native helpers (sqrt, getEnv ...) never
+  matched.
+- macOS: the SDK's headers are asked of =xcrun= at compile time; a compiled
+  block gets an ad-hoc signature (=codesign -s -=).
+- =wkbenchless nim-doctor [--allow-vm]=: runs plain Nim and a C import on the
+  built-in engine and reports; CI and release run it on every platform.
+- =scripts/build-tcc.sh [dest]=: the pinned TinyCC into =dest/tcc/=.
+  Releases ship =wkbenchless_<platform>.tar.gz= / =.zip= with =tcc/= beside
+  the binary, and the bare binary as before. =WKB_NO_TCC=1= ignores libtcc.
+- Tests: =src/test_nim_engines.nim= (flags, the libtcc engine, the VM
+  fallback, =:cache= across both).
+
+** Limits
+- tcc: C only (no =importcpp=), unoptimised code, headers it can parse.
+  Linux needs the libc headers (=libc6-dev= / =glibc-devel=); macOS needs the
+  SDK (Xcode Command Line Tools). Without them: the VM.
+- VM: no =importc= / =dynlib=; NimScript's subset of std/os.
+- =--threads:off= on the built-in engine.
+
+* Phase 3 (next): the install is a git checkout
+
+=~/.local/share/wkbenchless/{src,deps,bin}=: =src= a clone at the release
+tag, =deps= pinned by =deps.lock= (no nimble), the prebuilt binary + =tcc/=
+in =bin=. =wkbenchless self-install= / =self-update=; =M-x rebuild= compiles
+=src= (with the system's Nim). =nimble install= stops being the user path.
+
+* Phase 4 (next): agents open pull requests
+
+A tracked =AGENTS.md= (how to build, test, open a PR); =ctl dev-branch=,
+=dev-test=, =rebuild --from <worktree>= (with the last good binary kept), =ctl
+pr= (tests must pass; push a branch or a fork, =gh pr create=). Building
+needs the system's Nim; without it CI builds the PR.

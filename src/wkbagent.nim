@@ -373,8 +373,11 @@ proc vNimRun(app: var App; args: seq[string]; body: string): string =
   ## below) it goes there; otherwise scratch.nim + `nim r` in the bash session,
   ## from the project root so config.nims paths apply.
   if strip(body).len == 0: return "(no code on stdin)"
-  if gRepls.hasKey("nimteractive"):
-    let id = submitEval(app, "nimteractive", "default", body)
+  # the system's `nim` (the project's own packages, full speed) when there is
+  # one, else the editor's built-in Nim
+  let lang = if findExe("nim").len > 0: "nim" else: "nimteractive"
+  if gRepls.hasKey(lang):
+    let id = submitEval(app, lang, "default", body)
     if id != 0: return "queued: job " & $id
   let root = nimbleRoot(getCurrentDir())
   let dir = if root.len > 0: root else: getCurrentDir()
@@ -394,24 +397,27 @@ proc vNimRun(app: var App; args: seq[string]; body: string): string =
 # `wkbenchless nim-host` (see src/nimhost.nim + the subcommand dispatch in
 # wkbenchless.nim), which drives the vendored warm engine (src/nimsession.nim,
 # from lf-araujo/nimteractive). It speaks the session's own RUN/BOR/END text
-# protocol directly, so org `#+begin_src nimteractive` blocks, `wkbenchless ctl eval
-# nimteractive` and `nim-run` all get the fast warm path (each eval only
-# delta-recompiles the growing script). Registered as `nimteractive` to keep
-# it distinct from a plain compiled `nim` block.
+# protocol directly, so org `#+begin_src nim` / `nimteractive` blocks,
+# `wkbenchless ctl eval nim|nimteractive` and `nim-run` all go through it. Each
+# eval recompiles the growing script; `nim` with the system's `nim` (and its
+# warm compiler), `nimteractive` with the editor's own (wkbnimc + libtcc).
 
 proc registerNimSession() =
+  ## Two Nim sessions on the same host: `nim` blocks compile with the
+  ## system's `nim`; `nimteractive` blocks with the compiler built into the
+  ## editor (+ libtcc, else Nim's VM), so they run with nothing installed.
   let self = getAppFilename()
   if self.len == 0 or not fileExists(self): return
   let root = nimbleRoot(getCurrentDir())
   let cwd = if root.len > 0: root else: getCurrentDir()
-  let spec = ReplSpec(
-    argv: @[self, "nim-host"],
-    cwd: cwd,
-    prime: "",                 # the host initialises itself on startup
-    ready: "",                 # ... and prints WKBDRVxREADY then, no priming
-    run: "RUN {file} {nonce}\n",
-    quit: "QUIT\n")
-  registerRepl("nimteractive", spec)
+  for (lang, engine) in [("nim", "--engine:system"), ("nimteractive", "--engine:builtin")]:
+    registerRepl(lang, ReplSpec(
+      argv: @[self, "nim-host", engine],
+      cwd: cwd,
+      prime: "",                 # the host initialises itself on startup
+      ready: "",                 # ... and prints WKBDRVxREADY then, no priming
+      run: "RUN {file} {nonce}\n",
+      quit: "QUIT\n"))
 
 proc vHelp(app: var App; args: seq[string]; body: string): string =
   ## `wkbenchless ctl help`: every extension-registered verb, one line each -- the

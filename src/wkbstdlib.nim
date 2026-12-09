@@ -11,7 +11,10 @@ proc collectStdlib(): seq[tuple[rel, text: string]] {.compileTime.} =
   ## (path relative to lib/, contents): the lib root's .nim/.h files and the
   ## subtrees a config can reach.
   for kind, f in walkDir(nimLibRoot):
-    if kind == pcFile and (f.endsWith(".nim") or f.endsWith(".h")):
+    # stdlib.nimble too: it makes these modules package `stdlib`, which is how
+    # the VM finds its native helpers (vmops: stdlib.math.sqrt, stdlib.os...)
+    if kind == pcFile and (f.endsWith(".nim") or f.endsWith(".h") or
+                           f.endsWith(".nimble")):
       result.add (f.extractFilename, staticRead(f))
   for sub in ["system", "core", "pure", "std", "posix", "windows", "wrappers"]:
     if dirExists(nimLibRoot / sub):
