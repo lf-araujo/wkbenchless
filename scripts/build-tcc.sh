@@ -37,6 +37,13 @@ case "$(uname -s)" in
     rm -rf "$dest/doc" "$dest/examples" "$dest/libtcc" 2>/dev/null || true
     ;;
   *)
+    if [ "$(uname -s)" = Darwin ]; then
+      # TinyCC links libtcc.dylib -flat_namespace: inside another program its
+      # own globals (`file`, `tok` ...) then bind to same-named symbols of
+      # other images, and the first write crashes (SIGBUS in preprocess_start).
+      # The default two-level namespace keeps them its own.
+      sed -i.orig 's/LDFLAGS += -flat_namespace//' "$work/Makefile"
+    fi
     (cd "$work" &&
      ./configure --prefix="$dest" --libdir="$dest" --tccdir="$dest" --disable-static >/dev/null &&
      make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" >/dev/null &&
