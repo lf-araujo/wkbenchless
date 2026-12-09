@@ -20,4 +20,5 @@ build/
 .toxcore/
 # Claude Code: agent instructions and local state stay out of the repo
 CLAUDE.md
+3CODE.md
 .claude/
