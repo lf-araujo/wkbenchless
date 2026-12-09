@@ -173,6 +173,36 @@ block code_styler_relay:
   check "an Rmd chunk reaches the styler", styled.len > 0 and
     styled.allIt(it == "chunk <- 1\n")
 
+block org_modern_glyphs:
+  proc line(r: seq[Run]; y: int): string =
+    for x in r:
+      if x.y == y: result.add x.text
+  proc rowOf(r: seq[Run]; needle: string): string =
+    let ys = rowsOf(r, needle)
+    if ys.len > 0: line(r, ys[0]) else: ""
+  let r = draw(langOrg, "* One\n** Two [1/2]\n*** Three\n" &
+    "- dash item\n+ plus item\n  * star item\n" &
+    "- [ ] open box\n- [X] done box\n- [-] half box\n1. [ ] numbered\n" &
+    "-----\n*bold* not a heading\n" &
+    "#+begin_src r\n- not a list\n* x\n#+end_src\n", w = 800)
+  check "level 1 star is a bullet", rowOf(r, "One").startsWith("◉ One")
+  check "level 2: blank leading star", rowOf(r, "Two").startsWith(" ○ Two")
+  check "level 3: two blanks", rowOf(r, "Three").startsWith("  ◈ Three")
+  check "a progress cookie: pie, then the count",
+    "◑" in rowOf(r, "Two") and "1/2" in rowOf(r, "Two") and
+    "[1/2]" notin rowOf(r, "Two")
+  check "a - bullet", rowOf(r, "dash item").startsWith("– dash")
+  check "a + bullet", rowOf(r, "plus item").startsWith("◦ plus")
+  check "an indented * bullet", rowOf(r, "star item").startsWith("  • star")
+  check "an open checkbox", rowOf(r, "open box").startsWith("– □ open")
+  check "a ticked checkbox", rowOf(r, "done box").startsWith("– ⊠ done")
+  check "a partial checkbox", rowOf(r, "half box").startsWith("– ◫ half")
+  check "a checkbox in a numbered item", rowOf(r, "numbered").startsWith("1. □ numbered")
+  check "a rule is one line", "─────" in joined(r)
+  check "*bold* at a line start is not a heading", "◉" notin rowOf(r, "not a heading")
+  check "a source block keeps its markup",
+    "#+begin_src r- not a list* x#+end_src" in joined(r)
+
 if fails > 0:
   echo "test_synedit_render: ", fails, " FAILED"
   quit(1)

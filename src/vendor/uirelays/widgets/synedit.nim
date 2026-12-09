@@ -133,7 +133,9 @@ type
     cfBold,      ## draw with the bold face (org *emphasis*)
     cfItalic,    ## draw with the italic face (org /emphasis/)
     cfHidden,    ## not drawn at all (org markup chars / hidden link targets)
-    cfPill       ## drawn as a rounded label (org TODO keywords, tags, dates)
+    cfPill,      ## drawn as a rounded label (org TODO keywords, tags, dates)
+    cfGlyph      ## drawn as a symbol in place of its character (org-modern
+                 ## heading stars, list bullets, checkboxes, rules; `orgGlyph`)
   CellFlags* = set[CellFlag]
 
   Cell* = object
@@ -3463,6 +3465,15 @@ proc drawTextLine(s: var SynEdit; i: int; dim: var Rect; blink: bool): int =
             inc db.charsLen
             inc col
           db.chars[db.charsLen] = '\0'
+        elif cfGlyph in cell.f:
+          # an org-modern symbol in place of the markup character
+          let g = orgGlyph(s, db.i)
+          if db.charsLen + g.len > high(db.chars):
+            break                          # no room for the glyph; flush + re-read
+          for b in g:
+            db.chars[db.charsLen] = b
+            db.toCursor[db.charsLen] = db.i
+            inc db.charsLen
         elif db.lineNoWrap and cell.c in {'|', '+', '-'}:
           # substitute a box-drawing glyph (1-3 UTF-8 bytes, still one column)
           let g = tableGlyph(cell.c, tblSep, db.i == firstBar, db.i == lastBar)
