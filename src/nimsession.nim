@@ -196,7 +196,8 @@ proc nextTag(s: Session; suffix = ""): string =
 proc runLib(soPath: string): tuple[stdout: string, err: string] =
   ## Load `soPath`: `--app:lib` runs NimMain as the library loads (a POSIX
   ## constructor; DllMain on Windows), so top-level statements -- and their
-  ## stdout -- run inside loadLib itself. FD 1 points at a temp file meanwhile:
+  ## stdout -- run inside loadLib itself; a built-in (tcc) library is built
+  ## --noMain and its NimMain called here instead. FD 1 points at a temp file meanwhile:
   ## a file never fills up, where a pipe nobody reads until the load returns
   ## blocked the block's writes for good once it held 64 KB.
   let capPath = soPath & ".out"
@@ -209,7 +210,13 @@ proc runLib(soPath: string): tuple[stdout: string, err: string] =
   var runErr = ""
   let lib = loadLib(soPath)
   if lib == nil: runErr = "could not load " & soPath
-  else: unloadLib(lib)
+  else:
+    if gEngine == enBuiltin:
+      # built --noMain (wkbnimc): the program runs when called, not on load
+      let main = cast[proc() {.cdecl, gcsafe.}](lib.symAddr("NimMain"))
+      if main == nil: runErr = "no NimMain in " & soPath
+      else: main()
+    unloadLib(lib)
   stdout.flushFile()
   discard cDup2(savedOut, 1)
   discard cClose(savedOut)

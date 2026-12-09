@@ -41,7 +41,8 @@ proc evalAsNims(path: string; searchPaths: openArray[string]) =
     if sev == Severity.Error and config.m.errorOutputs != {}:
       raise newException(VmBlockError, toFileLineCol(config, info) & ": " & msg)
   let m = graph.makeModule(path)
-  incl(m, sfMainModule)
+  when (NimMajor, NimMinor) >= (2, 4): incl(m, sfMainModule)   # 2.4: flags behind accessors
+  else: incl(m.flags, sfMainModule)
   let idgen = idGeneratorFromModule(m)
   let vm = setupVM(m, cache, path, graph, idgen)
   vm.mode = emRepl

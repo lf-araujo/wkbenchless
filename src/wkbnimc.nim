@@ -245,13 +245,14 @@ proc compileToC(args: string) =
 proc buildLibrary(project, target, nimcache: string; paths: seq[string] = @[];
                   session = false) =
   ## project.nim -> target (a shared library), with no external tools.
-  ## Raises NimCompileError (the program) or ToolError (libtcc). A `session`
-  ## build (a src block) keeps NimMain, so its top-level code runs as the
-  ## library loads, and can load OpenSSL (-d:ssl), as the `nim c` one does;
-  ## a config's runs when the editor calls into it.
+  ## Raises NimCompileError (the program) or ToolError (libtcc). Both kinds
+  ## leave NimMain to the caller (--noMain): tcc does not always emit a load
+  ## constructor (no .init_array on Ubuntu 22.04's crt files), so a src block's
+  ## loader calls NimMain itself (nimsession.runLib), as the config's does. A
+  ## `session` build (a src block) can load OpenSSL (-d:ssl), as `nim c` can.
   if not loadTcc(): raise newException(ToolError, "tcc: libtcc not found (" & tccLibName & ")")
-  var args = "c --compileOnly --app:lib " &
-    (if session: "-d:ssl " else: "--noMain ") & "--threads:off -d:release " &
+  var args = "c --compileOnly --app:lib --noMain " &
+    (if session: "-d:ssl " else: "") & "--threads:off -d:release " &
     "--hints:off --warnings:off --cc:tcc --lib:" & stdlibDir().quoteShell &
     " --nimcache:" & nimcache.quoteShell
   for p in paths: args.add " --path:" & p.quoteShell
