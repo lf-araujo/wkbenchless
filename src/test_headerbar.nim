@@ -69,4 +69,42 @@ block edges:
   doAssert resizeEdgeAt(800, 600, 798, 598) == (true, reBottomRight)
   doAssert not resizeEdgeAt(800, 600, 400, 300).hit
 
+block barDrag:
+  var d = initBarDrag()
+  doAssert d.press(100, 10, 1.0) == daNone          # a press only arms
+  doAssert d.motion(102, 11) == daNone              # within the threshold
+  doAssert d.motion(110, 10) == daMove              # a drag moves the window
+  doAssert d.motion(140, 10) == daNone              # once
+  d.release()
+  # a double-click: release between the presses, as a real one has
+  d = initBarDrag()
+  doAssert d.press(100, 10, 5.0) == daNone
+  d.release()
+  doAssert d.press(101, 10, 5.25) == daToggleMaximize
+  doAssert d.motion(130, 10) == daNone              # no move after it
+  doAssert d.press(101, 10, 5.4) == daNone          # a third press starts afresh
+  # too slow, or too far apart: two single presses
+  d = initBarDrag()
+  doAssert d.press(100, 10, 1.0) == daNone
+  d.release()
+  doAssert d.press(100, 10, 1.6) == daNone
+  d = initBarDrag()
+  doAssert d.press(100, 10, 1.0) == daNone
+  d.release()
+  doAssert d.press(200, 10, 1.1) == daNone
+  # a drag is not the first half of a double-click
+  d = initBarDrag()
+  doAssert d.press(100, 10, 1.0) == daNone
+  doAssert d.motion(120, 10) == daMove
+  d.release()
+  doAssert d.press(120, 10, 1.1) == daNone
+  # a driver that counts clicks on the press
+  d = initBarDrag()
+  doAssert d.press(100, 10, 1.0, clicks = 2) == daToggleMaximize
+  # released without a drag: no move later
+  d = initBarDrag()
+  doAssert d.press(100, 10, 1.0) == daNone
+  d.release()
+  doAssert d.motion(150, 10) == daNone
+
 echo "headerbar ok"

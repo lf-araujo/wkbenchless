@@ -1029,6 +1029,7 @@ proc main() =
     laySrc   = parseLayout(layoutSrcStr(paneSessionH, paneRightW, paneObjectsH))
   var toolbarMenuOpen = false             # the header [☰] menu is showing
   var toolbarMenuX = 0                    # its right edge (menu grows left from here)
+  var barDrag = initBarDrag()             # the bar's empty space: drag / double-click
   var ctrl = startControl()              # control socket for `wkbenchless ctl` / agents
   let termGridPath = getTempDir() / "wkbenchless-termgrid"
   var termRepaintFrames = 0              # fallback nudge if no grid snapshot exists
@@ -1329,6 +1330,17 @@ proc main() =
        e.y >= gStatusCircleRect.y and e.y < gStatusCircleRect.y + gStatusCircleRect.h:
       gStatusCircleClick(app)
       consumed = true
+    # A press held on the header bar's empty space: dragging it moves the
+    # window (started here, not on the press, so a double-click still arrives).
+    if barDrag.armed:
+      if e.kind == MouseMoveEvent:
+        if barDrag.motion(e.x, e.y) == daMove:
+          discard windowOp(woMove)
+          barDrag.release()
+        consumed = true
+      elif e.kind in {MouseUpEvent, MouseDownEvent}:
+        barDrag.release()
+        if e.kind == MouseUpEvent: consumed = true
     # No system frame: the window's edges resize it, before anything below
     # takes the press (the compositor does the resizing).
     if gHeaderBar and not consumed and e.kind == MouseDownEvent and
@@ -1367,8 +1379,8 @@ proc main() =
           of hpClose: discard windowOp(woClose)   # as the system's close: unsaved work is guarded
           of hpDrag:
             if gHeaderBar:                    # GNOME: drag moves, double-click maximizes
-              if e.clicks >= 2: discard windowOp(woToggleMaximize)
-              else: discard windowOp(woMove)
+              if barDrag.press(e.x, e.y, epochTime(), e.clicks) == daToggleMaximize:
+                discard windowOp(woToggleMaximize)
           of hpNone: chromeHit = false
         of RightButton:
           if it.part == hpDrag and gHeaderBar: discard windowOp(woMenu)

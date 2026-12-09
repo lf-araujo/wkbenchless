@@ -166,3 +166,57 @@ proc resizeEdgeAt*(width, height, x, y: int; border = ResizeBorder):
   if left: return (true, reLeft)
   if right: return (true, reRight)
   (false, reBottomRight)
+
+# --- the bar's empty space: drag to move, double-click to maximize ----------
+#
+# Starting the compositor's move on the press itself hands it the pointer, so
+# the release and the second press of a double-click never reach the window
+# (and siwin reports a double-click on the *release*, after the press was
+# already acted on). As GTK does, a press only arms a drag: moving past
+# `DragThreshold` starts the move, and a second press within
+# `DoubleClickTime` near the first toggles maximize.
+
+const
+  DragThreshold* = 4         ## pixels the pointer moves before a drag starts
+  DoubleClickTime* = 0.4     ## seconds between the presses of a double-click
+  DoubleClickSlop* = 6       ## pixels the second press may land from the first
+
+type
+  DragAction* = enum
+    daNone,                  ## nothing to do (yet)
+    daMove,                  ## start the window move
+    daToggleMaximize         ## a double-click: maximize / restore
+
+  BarDrag* = object
+    armed*: bool             ## a press on the bar is held, no drag yet
+    x*, y*: int              ## where it was pressed
+    lastPress*: float        ## when the last press on the bar was (s), or < 0
+    lastX*, lastY*: int
+
+proc initBarDrag*(): BarDrag = BarDrag(lastPress: -1.0)
+
+proc press*(d: var BarDrag; x, y: int; now: float; clicks = 1): DragAction =
+  ## A left press on the bar's empty space. `clicks` is the driver's count,
+  ## where it reports one on the press; the timing here covers the rest.
+  if clicks >= 2 or (d.lastPress >= 0 and now - d.lastPress <= DoubleClickTime and
+                     abs(x - d.lastX) <= DoubleClickSlop and
+                     abs(y - d.lastY) <= DoubleClickSlop):
+    d.armed = false
+    d.lastPress = -1.0       # a third press starts afresh
+    return daToggleMaximize
+  d.armed = true
+  d.x = x; d.y = y
+  d.lastPress = now; d.lastX = x; d.lastY = y
+  daNone
+
+proc motion*(d: var BarDrag; x, y: int): DragAction =
+  ## The pointer moved: past the threshold with the press held, move the window.
+  if d.armed and (abs(x - d.x) > DragThreshold or abs(y - d.y) > DragThreshold):
+    d.armed = false
+    d.lastPress = -1.0       # a drag is not the first half of a double-click
+    return daMove
+  daNone
+
+proc release*(d: var BarDrag) =
+  ## The button was released (or the press went elsewhere): no drag.
+  d.armed = false
