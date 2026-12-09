@@ -41,7 +41,9 @@ case "$(uname -s)" in
      ./configure --prefix="$dest" --libdir="$dest" --tccdir="$dest" --disable-static >/dev/null &&
      make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" >/dev/null &&
      make install >/dev/null)
-    rm -rf "$dest/bin" "$dest/share" "$dest"/*.o
+    # WKB_TCC_KEEP_BIN=1: keep the tcc executable too (diagnosing tcc itself)
+    if [ -z "${WKB_TCC_KEEP_BIN:-}" ]; then rm -rf "$dest/bin"; fi
+    rm -rf "$dest/share" "$dest"/*.o
     ;;
 esac
 

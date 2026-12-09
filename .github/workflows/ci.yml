@@ -89,6 +89,23 @@ jobs:
           scripts/build-tcc.sh .
           ./wkbenchless${{ matrix.config.exe }} nim-doctor
 
+      # TEMPORARY (macOS libtcc SIGBUS): where it crashes, and whether tcc
+      # itself works on this machine.
+      - name: Diagnose libtcc (macOS)
+        if: failure() && runner.os == 'macOS'
+        run: |
+          set -x
+          WKB_TCC_KEEP_BIN=1 scripts/build-tcc.sh "$RUNNER_TEMP/tccdiag" || true
+          T="$RUNNER_TEMP/tccdiag/tcc"; ls -la "$T" "$T/bin" || true
+          printf 'int f(void){ return 42; }\n' > "$RUNNER_TEMP/f.c"
+          printf '#include <stdio.h>\nint main(void){ printf("tcc exe ok\\n"); return 0; }\n' > "$RUNNER_TEMP/m.c"
+          "$T/bin/tcc" -B"$T" -shared -o "$RUNNER_TEMP/f.dylib" "$RUNNER_TEMP/f.c"; echo "tcc -shared: $?"
+          "$T/bin/tcc" -B"$T" -o "$RUNNER_TEMP/m" "$RUNNER_TEMP/m.c" && "$RUNNER_TEMP/m"; echo "tcc exe: $?"
+          "$T/bin/tcc" -vv 2>&1 | head -20 || true
+          nm -gU "$T/libtcc.dylib" | grep -E " _tcc_(new|set_options|add_library_path|output_file|set_output_type)" || true
+          mkdir -p "$RUNNER_TEMP/nb" && printf 'echo 6 * 7\n' > "$RUNNER_TEMP/nb/p.nim"
+          lldb --batch -o run -o "bt 25" -- ./wkbenchless nim-build "$RUNNER_TEMP/nb/p.nim" "$RUNNER_TEMP/nb/p.dylib" "$RUNNER_TEMP/nb/cache" || true
+
       # Unit tests. Each skips what needs a tool the runner lacks (R, pandoc,
       # bash). Windows runs the ones that need no POSIX shell; the session
       # tests drive bash REPLs over a PTY. Manual integration tools
