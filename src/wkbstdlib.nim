@@ -7,6 +7,21 @@ import std/[os, strutils, hashes, compilesettings]
 
 const nimLibRoot = querySetting(libPath)   ## the stdlib this editor is built with
 
+const tccCasX86 = "elif defined(tcc):\n  when defined(amd64):"
+
+proc patchForTcc(rel, text: string): string {.compileTime.} =
+  ## Nim < 2.4's std/sysatomics gives tcc x86 inline asm (`__tcc_cas`) on any
+  ## CPU, which tcc refuses on arm64 ("asm constraint '=q'"): elsewhere
+  ## `__tcc_cas` is tcc's own __atomic_compare_exchange builtin.
+  ## Nim 2.4 uses C11 atomics for tcc and has no such branch.
+  result = text
+  if rel == "std/sysatomics.nim" and tccCasX86 in text:
+    result = text.replace(tccCasX86, "elif defined(tcc):\n" &
+      "  when not (defined(amd64) or defined(i386)):\n" &
+      "    {.emit:\"\"\"\nstatic int __tcc_cas(NI *ptr, NI oldVal, NI newVal)\n" &
+      "{ return __atomic_compare_exchange(ptr, &oldVal, &newVal, 0, 5, 5); }\n\"\"\".}\n" &
+      "  elif defined(amd64):")
+
 proc collectStdlib(): seq[tuple[rel, text: string]] {.compileTime.} =
   ## (path relative to lib/, contents): the lib root's .nim/.h files and the
   ## subtrees a config can reach.
@@ -20,10 +35,12 @@ proc collectStdlib(): seq[tuple[rel, text: string]] {.compileTime.} =
     if dirExists(nimLibRoot / sub):
       for f in walkDirRec(nimLibRoot / sub):
         if f.endsWith(".nim") or f.endsWith(".h"):
-          result.add (f[nimLibRoot.len + 1 .. ^1].replace('\\', '/'), staticRead(f))
+          let rel = f[nimLibRoot.len + 1 .. ^1].replace('\\', '/')
+          result.add (rel, patchForTcc(rel, staticRead(f)))
 
 const embeddedLib = collectStdlib()
-const libStamp* = NimVersion & "-" & toHex(hash(embeddedLib.len) !& hash(embeddedLib[^1].text), 8)
+const libStamp* = NimVersion & "-p2-" &   # p2: patchForTcc
+  toHex(hash(embeddedLib.len) !& hash(embeddedLib[^1].text), 8)
 
 proc stdlibDir*(): string =
   ## The unpacked lib/ directory (created on first use; the stamp changes with
