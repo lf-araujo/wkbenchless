@@ -79,6 +79,19 @@ dollars, lets Claude read, edit and run only `--check`, and answers with a
 short report (status, session id, cost, changed files, result). An agenda
 item you were dispatched (an `AGENDA ITEM` packet) follows that skill.
 
+## Find files — `find-file`, `related`, `recent-files` (wkb-file-search)
+Locate files by name or content, or by what the user works on, instead of
+`find` / `grep -r` over the disk (with the wkb-file-search package installed;
+`wkbenchless ctl help` lists them):
+```sh
+wkbenchless ctl find-file <query...> [--limit N] [--in DIR]   # names, then contents; this project first
+wkbenchless ctl related [file]          # used together with it, then similar (default: the open buffer)
+wkbenchless ctl recent-files [--days N] # what the user used lately
+```
+One `path  [kind]` line per file; paths inside the project are relative to
+it. Only the user's allowed folders are searched — an answer outside them
+means "not there", not "look elsewhere".
+
 ## Edit the buffer
 - `echo TEXT | wkbenchless ctl set-buffer` — replace the whole buffer.
 - `echo TEXT | wkbenchless ctl insert <line>` — insert before 1-based `<line>`.

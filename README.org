@@ -195,6 +195,7 @@ addChannel("~/src/my-channel")                     # or a folder
 | wkb-references       | citation context, BibTeX and Zotero lookups                     |
 | wkb-collab           | P2P co-editing over Tox (CRDT), and a channel other packages use |
 | wkb-copilot          | GitHub Copilot ghost-text completion                            |
+| wkb-file-search      | nim-whisker's file search for agents (find-file, related, recent-files), allowlisted; opened files fed to the desktop's recent list and Zeitgeist |
 | wkb-package-template | a starting point for your own                                   |
 
 ** Writing a package
