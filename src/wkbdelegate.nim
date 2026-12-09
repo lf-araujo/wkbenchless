@@ -25,6 +25,9 @@ const
   MaxBudget* = 2.00
   ReportResultLines* = 40        ## Claude's final text, shortened to this
   BaseTools* = ["Read", "Glob", "Grep", "Edit", "Write"]
+  ClaudeBillingEnv* = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+    ## cleared for every delegation: either would bill the API instead of
+    ## using the subscription login
   BriefPrompt* = "You were handed a brief by another agent. Work from it: " &
     "read only the files it names unless that proves impossible, and say so " &
     "if it does. Do not commit. End with a short summary of what you changed " &
@@ -121,8 +124,11 @@ proc delegateScript*(self, claude: string; o: DelegateOpts;
   ## The bash the `delegate` session runs: Claude in `o.dir`, then the report.
   var cmd = shq(claude)
   for a in claudeArgs(o): cmd.add " " & shq(a)
-  # a subshell: the session's own shell keeps its directory, and survives
-  "( cd " & shq(o.dir) & " && " & cmd & " < " & shq(brief) & " > " & shq(outPath) &
+  # A subshell: the session's own shell keeps its directory and environment,
+  # and survives. Without an API key or token in the environment, Claude Code
+  # uses the claude.ai login -- the subscription -- never per-token billing.
+  "( unset " & ClaudeBillingEnv.join(" ") & "; cd " & shq(o.dir) & " && " & cmd &
+    " < " & shq(brief) & " > " & shq(outPath) &
     " 2> " & shq(errPath) & "; " &
     shq(self) & " delegate-report " & shq(outPath) & " " & shq(errPath) & " " &
     shq(o.dir) & " " & shq(o.model) & " " & shq(formatFloat(o.budget, ffDecimal, 2)) & " )"

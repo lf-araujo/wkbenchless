@@ -32,7 +32,8 @@ block commandLine:
   let t = a.find("--allowedTools")
   doAssert t > 0 and a[t + 1 .. ^1] == @["Read", "Glob", "Grep", "Edit", "Write", "Bash(make test)"]
   let s = delegateScript("/bin/wkb", "/bin/claude", o, "/c/b.md", "/c/o.json", "/c/e.err")
-  doAssert s.startsWith("( cd '/r' && '/bin/claude' '-p'") and s.endsWith(" )")
+  doAssert s.startsWith("( unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN; cd '/r' && '/bin/claude' '-p'")
+  doAssert s.endsWith(" )")
   doAssert "< '/c/b.md' > '/c/o.json' 2> '/c/e.err'; '/bin/wkb' delegate-report" in s
   doAssert shq("it's") == "'it'\\''s'"
 
