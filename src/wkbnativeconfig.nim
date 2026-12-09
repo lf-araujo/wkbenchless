@@ -182,10 +182,10 @@ proc hChannel(url: cstring) {.cdecl.} =
 
 proc trialSet[T](setter: proc(name: string; value: T): bool {.nimcall.}; name: string; value: T) =
   ## Reject an unknown setting now (it fails the load), apply it on commit.
-  let saved = (gTerminalDir, gZoteroDir, gAgendaDir, gRemoteLaunchTimeout, gLatexDpi, gBufferTabs)
+  let saved = (gTerminalDir, gZoteroDir, gAgendaDir, gAgendaExclude, gRemoteLaunchTimeout, gLatexDpi, gBufferTabs)
   let undo = optionSaver(name)
   if not setter(name, value): loader.loadErrors.add "setOpt: unknown setting " & name
-  (gTerminalDir, gZoteroDir, gAgendaDir, gRemoteLaunchTimeout, gLatexDpi, gBufferTabs) = saved
+  (gTerminalDir, gZoteroDir, gAgendaDir, gAgendaExclude, gRemoteLaunchTimeout, gLatexDpi, gBufferTabs) = saved
   if undo != nil: undo()
   whenLoaded(proc(x: var App) = discard setter(name, value))
 

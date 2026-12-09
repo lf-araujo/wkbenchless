@@ -915,6 +915,15 @@ proc main() =
   var fontSize = 16   # ~12pt at 96dpi
   var font = openFont(fontPath, fontSize, metrics)
   var bigFont = openFont(fontPath, fontSize * 3 div 2, bigMetrics)   # ~1.5x
+  proc openHeadingFonts(fs: int): array[3, Font] =
+    ## * / ** / *** headings: about 1.3x, 1.15x, 1.07x the body, each at least
+    ## a pixel apart (so the steps survive a small zoom), all below the title.
+    var m: FontMetrics
+    let h3 = max(fs + 1, (fs * 107 + 50) div 100)
+    let h2 = max(h3 + 1, (fs * 115 + 50) div 100)
+    let h1 = min(max(h2 + 1, (fs * 13 + 5) div 10), fs * 3 div 2 - 1)
+    [openFont(fontPath, h1, m), openFont(fontPath, h2, m), openFont(fontPath, h3, m)]
+  var headingFonts = openHeadingFonts(fontSize)
   var lineH = metrics.lineHeight
   var emMetrics: FontMetrics
   var boldFont = openFont(facePath("Bold"), fontSize, emMetrics)
@@ -930,14 +939,20 @@ proc main() =
     ed.setEmphasisFonts(boldFont, italicFont, boldItalicFont, captionFont)
 
   registerBuiltins()
-  defcommand("agenda", "Agenda: the open TODOs under the project folder (gAgendaDir)",
+  defcommand("agenda", "Agenda: the open TODOs of this repository, else of the project folder (gAgendaDir)",
              openAgenda)
+  defcommand("agenda-projects", "Agenda: the open TODOs under the project folder (gAgendaDir)",
+             openAgendaProjects)
+  defcommand("agenda-repo", "Agenda: the open TODOs (headlines and code comments) of this git repository",
+             openAgendaRepo)
   var app = App(ed: createSynEdit(font),
                 objects: createSynEdit(font), help: createSynEdit(font),
                 curLang: "r", curSession: "default", focus: "editor",
                 font: font, bigFont: bigFont, fontSize: fontSize,
                 termActive: -1, running: true, msg: "ready")
   app.ed.bigFont = bigFont
+  app.headingFonts = headingFonts
+  app.ed.headingFonts = headingFonts
   applyEmphasisFonts(app.ed)
   app.objects.setText("Objects\n(run a block: C-c C-c)\n")
   app.help.setText("Help\n(F1 on a word)\n")
@@ -970,7 +985,7 @@ proc main() =
   # `--goto N`: restore the cursor line after a recompile re-exec.
   for i in 1 .. paramCount() - 1:
     if paramStr(i) == "--goto":
-      try: app.ed.gotoLine(parseInt(paramStr(i + 1)), 0)
+      try: app.ed.gotoLine(parseInt(paramStr(i + 1)) + 1, 0)   # a 0-based line; gotoLine is 1-based
       except ValueError: discard
   # More files on the command line: each in a buffer (tab) of its own, the
   # first one staying in front.
@@ -1266,6 +1281,8 @@ proc main() =
       setState("fontSize", $fontSize)            # remember across restarts
       font = openFont(fontPath, fontSize, metrics)
       bigFont = openFont(fontPath, fontSize * 3 div 2, bigMetrics)
+      headingFonts = openHeadingFonts(fontSize)
+      app.headingFonts = headingFonts
       boldFont = openFont(facePath("Bold"), fontSize, emMetrics)
       italicFont = openFont(facePath("Italic"), fontSize, emMetrics)
       boldItalicFont = openFont(facePath("BoldItalic"), fontSize, emMetrics)
@@ -1277,9 +1294,11 @@ proc main() =
       app.font = font; app.bigFont = bigFont
       app.ed.setFont(font)
       app.objects.setFont(font); app.help.setFont(font)
-      app.ed.bigFont = bigFont; applyEmphasisFonts(app.ed)
+      app.ed.bigFont = bigFont; app.ed.headingFonts = headingFonts
+      applyEmphasisFonts(app.ed)
       for b in app.buffers.mitems:
-        b.ed.setFont(font); b.ed.bigFont = bigFont; applyEmphasisFonts(b.ed)
+        b.ed.setFont(font); b.ed.bigFont = bigFont; b.ed.headingFonts = headingFonts
+        applyEmphasisFonts(b.ed)
 
     screen = getWindowLayout()
     let lay = if app.srcEdit: laySrc
@@ -1600,7 +1619,7 @@ proc main() =
         app.ed.gotoPos(act.pos)              # a [cite:@key] jumps to its BibTeX
         if linkAtCursor(app).len == 0:
           let key = keyAtPoint(app.ed.getLineText(app.ed.currentLine),
-                               app.ed.currentCol, maxDist = 12)
+                               app.cursorByte, maxDist = 12)
           if key.len > 0:
             app.msg = citeGoto(app, key)
           else:
@@ -1846,8 +1865,12 @@ proc main() =
       # -- left side: position, mode, jobs, message -- cut to what fits
       let vimTag =
         if not app.vimEnabled: ""
-        elif app.vimMode == vmInsert: "   -- INSERT --"
-        else: "   -- NORMAL --"
+        else:
+          case app.vimMode
+          of vmInsert: "   -- INSERT --"
+          of vmVisual: "   -- VISUAL --"
+          of vmVisualLine: "   -- VISUAL LINE --"
+          of vmNormal: "   -- NORMAL --"
       let jobsTag = runningJobsLabel(app)
       var left = $(app.ed.currentLine + 1) & ":" & $(app.ed.currentCol + 1) & vimTag &
         (if jobsTag.len > 0: "   [jobs: " & jobsTag & "]" else: "") &
@@ -1976,7 +1999,7 @@ proc main() =
     if startupHooksPending and not configNotStarted and not configPending():
       startupHooksPending = false
       app.runHooks("startup")              # once, with the config's hooks in
-      agendaAtStartup(app)                 # gAgendaDir set: the agenda, not the welcome
+      agendaAtStartup(app)                 # in a repo / gAgendaDir set: the agenda
       needRedraw = true
 
   stopControl()                          # a real quit: drop instances/<pid>

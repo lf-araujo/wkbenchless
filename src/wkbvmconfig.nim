@@ -105,10 +105,10 @@ proc bindHostApi(i: Interpreter) =
     whenLoaded(proc(x: var App) = addChannel(url))
   host("setStringOpt"):
     let name = getString(a, 0); let value = getString(a, 1)
-    let saved = (gTerminalDir, gZoteroDir, gAgendaDir)
+    let saved = (gTerminalDir, gZoteroDir, gAgendaDir, gAgendaExclude)
     let undo = optionSaver(name)
     unknownOption(setStringOption(name, value), name)
-    (gTerminalDir, gZoteroDir, gAgendaDir) = saved
+    (gTerminalDir, gZoteroDir, gAgendaDir, gAgendaExclude) = saved
     if undo != nil: undo()
     whenLoaded(proc(x: var App) = discard setStringOption(name, value))
   host("setIntOpt"):

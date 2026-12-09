@@ -42,7 +42,8 @@ proc setIntOpt(name: string; value: int) = discard
 proc setBoolOpt(name: string; value: bool) = discard
 proc setOpt*(name: string; value: string) = setStringOpt(name, value)
   ## String settings: gTerminalDir, gZoteroDir, gAgendaDir (the
-  ## agenda's project folder), and any a package registers
+  ## agenda's project folder), gAgendaExclude (folders it skips, e.g.
+  ## "vendor node_modules"), and any a package registers
   ## (gClaudeCmd with the claude package).
 proc setOpt*(name: string; value: int) = setIntOpt(name, value)
   ## Integer settings: gRemoteLaunchTimeout, gLatexDpi.

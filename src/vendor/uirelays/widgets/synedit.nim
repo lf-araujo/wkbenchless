@@ -261,11 +261,16 @@ type
     # Undo
     actions: seq[Action]
     undoIdx: int
+    changeStart: int        ## where the last undo / redo began changing text
     version: int
     cacheId: int
     # Rendering
     font: Font
-    bigFont*: Font           ## larger font for org #+title/#+author/* headings
+    bigFont*: Font           ## larger font for org #+title/#+author (and headings,
+                             ## when the host gives no `headingFonts`)
+    headingFonts*: array[3, Font]  ## org * / ** / *** (Markdown # / ## / ###)
+                             ## headings, each a step smaller; deeper ones use
+                             ## the body font
     boldFont*, italicFont*, boldItalicFont*: Font  ## org emphasis faces
     captionFont*: Font       ## slightly larger face for #+caption lines
     theme*: Theme
@@ -1870,6 +1875,7 @@ proc gotoPos*(s: var SynEdit; pos: int) =
   while pos < s.len and (s[pos].ord and 0xC0) == 0x80: inc pos  # mid-rune: snap
   s.cursor = pos.Natural
   s.currentLine = s.getLineFromOffset(pos)
+  s.desiredCol = s.getColumn().Natural   # currentCol: where the cursor now is
   if s.currentLine >= s.firstLine + 1 and s.currentLine < s.firstLine + s.span.Natural - 1:
     discard "still in view"
   else:
@@ -1916,9 +1922,11 @@ proc undo*(s: var SynEdit) =
   ## logic above -- so one "undo" reverses an entire word of typing.
   if s.canUndo:
     let v = s.actions[s.undoIdx].version
+    s.changeStart = s.actions[s.undoIdx].pos
     s.applyUndo(s.actions[s.undoIdx])
     dec s.undoIdx
     while s.canUndo and s.actions[s.undoIdx].version == v:
+      s.changeStart = min(s.changeStart, s.actions[s.undoIdx].pos)
       s.applyUndo(s.actions[s.undoIdx])
       dec s.undoIdx
 
@@ -1926,13 +1934,19 @@ proc redo*(s: var SynEdit) =
   inc s.undoIdx
   if s.canUndo:
     let v = s.actions[s.undoIdx].version
+    s.changeStart = s.actions[s.undoIdx].pos
     s.applyRedo(s.actions[s.undoIdx])
     while s.undoIdx + 1 >= 0 and s.undoIdx + 1 < s.actions.len and
         s.actions[s.undoIdx + 1].version == v:
       inc s.undoIdx
+      s.changeStart = min(s.changeStart, s.actions[s.undoIdx].pos)
       s.applyRedo(s.actions[s.undoIdx])
   else:
     dec s.undoIdx
+
+proc lastChangeStart*(s: SynEdit): int {.inline.} = s.changeStart
+  ## Where the last `undo` / `redo` began changing the text: vim's `u` and
+  ## Ctrl-R put the caret there.
 
 # -- persistent / restorable undo (document history) -----------------------
 
@@ -2063,6 +2077,51 @@ proc selectAll(s: var SynEdit) =
 proc deselect*(s: var SynEdit) {.inline.} =
   ## Drop the selection without touching the text or the caret.
   s.selected.b = -1
+
+proc setSelection*(s: var SynEdit; a, b: int) =
+  ## Select the inclusive range [a, b] and leave the caret where it is (vim's
+  ## visual mode keeps the caret at one end); `b < a` clears it.
+  inc s.version
+  if b < a or a < 0: s.selected.b = -1
+  else: s.selected = (a, min(b, s.len - 1))
+
+proc caret*(s: SynEdit): int {.inline.} = s.cursor.int
+  ## The caret's buffer offset.
+
+proc lineStart*(s: SynEdit; line: int): int =
+  ## Offset of the first character of 0-based `line`.
+  s.getLineOffset(clamp(line, 0, s.numberOfLines.int).Natural)
+
+proc lineOfOffset*(s: SynEdit; pos: int): int =
+  ## The 0-based line holding offset `pos`.
+  s.getLineFromOffset(clamp(pos, 0, s.len)).int
+
+proc nextCharOffset*(s: SynEdit; pos: int): int =
+  ## The offset after the character (grapheme) at `pos`.
+  if pos >= s.len: s.len else: pos + s.graphemeLen(pos)
+
+proc prevCharOffset*(s: SynEdit; pos: int): int =
+  ## The offset of the character before `pos`.
+  var i = max(0, pos - 1)
+  while i > 0 and (s[i].ord and 0xC0) == 0x80: dec i
+  i
+
+proc moveCaret*(s: var SynEdit; pos: int; keepColumn = false) =
+  ## Put the caret at offset `pos` (snapped to a character start). The view
+  ## scrolls only as far as it must to show it -- unlike `gotoLine`, which
+  ## centres the line. `keepColumn`: leave the remembered column alone, so a
+  ## run of up/down moves keeps aiming at it across shorter lines.
+  var p = clamp(pos, 0, s.len)
+  while p < s.len and (s[p].ord and 0xC0) == 0x80: inc p
+  s.cursor = p.Natural
+  s.currentLine = s.getLineFromOffset(p)
+  if not keepColumn: s.desiredCol = s.getColumn().Natural
+  s.cursorMoved()
+
+proc columnOffset*(s: SynEdit; line, col: int): int =
+  ## Offset of column `col` (in characters) of 0-based `line`, clamped to the
+  ## end of the line.
+  s.offsetAtColumn(s.getLineOffset(clamp(line, 0, s.numberOfLines.int).Natural), col)
 
 proc hasSelection*(s: SynEdit): bool {.inline.} = s.selected.b >= 0
   ## Whether anything is selected. What a key does can turn on it: Ctrl+C is

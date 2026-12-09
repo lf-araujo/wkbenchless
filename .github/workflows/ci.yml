@@ -89,7 +89,7 @@ jobs:
           tests="test_bib test_cite test_cite_context test_collab_diverge test_diff test_file_palette
                  test_hist test_remote_login test_landmark test_regex
                  test_rmd_fold test_search test_session_view test_tmuxctl
-                 test_utf8_cursor test_headerbar"
+                 test_utf8_cursor test_headerbar test_vim"
           if [ "$RUNNER_OS" != "Windows" ]; then
             tests="$tests test_async_session test_nimcache test_nativeconfig test_ssh_reconnect
                    test_pandoc_ast test_pkgmeta test_pkgmgr test_ptysize

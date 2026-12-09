@@ -1,16 +1,27 @@
-## The agenda: every open TODO under the project folder (`gAgendaDir`,
-## `setOpt("gAgendaDir", "~/Documents/Projetos")` in config.nim), in a
-## read-mostly org buffer, *agenda*, grouped by file. With a project folder
-## set, a start with no file opens it in place of the welcome scratch;
-## M-x agenda opens or refreshes it any time.
+## The agenda: open TODOs in a read-mostly org buffer, *agenda*, grouped by
+## file. Which folder it lists depends on where you are:
 ##
-## Only .org, .md and .Rmd files are searched: org headlines and Markdown
-## headings that begin with an open keyword (TODO, NEXT, STARTED, WAITING,
-## HOLD, PROJ), with the SCHEDULED / DEADLINE line under them. The search runs
-## ripgrep when it is installed, else grep, else a walk in Nim, on a thread:
-## the editor stays responsive on a large tree. Each entry links to its line
-## (Ctrl+click or C-c C-o follows it); the org-modern pills of the editor
-## draw the keywords, priorities, tags and dates.
+## - in a git repository (the current file's, or the launch folder with no
+##   file): the whole repository -- org/Markdown TODO headlines, plus `TODO`
+##   comments in code (`# TODO`, `// TODO: ...`, `-- TODO`, ...);
+## - otherwise, the project folder (`gAgendaDir`,
+##   `setOpt("gAgendaDir", "~/Documents/Projetos")` in config.nim): its
+##   .org, .md and .Rmd files. A repository inside the project folder (or one
+##   holding it, like a dotfiles repo at ~) counts as the project folder.
+##
+## A start with no file opens it in place of the welcome scratch; M-x agenda
+## opens or refreshes it, M-x agenda-repo / agenda-projects pick the source.
+## Folders named in `gAgendaExclude` (default: vendor, node_modules,
+## third_party) are skipped, as are .gitignore'd files in a repository and
+## hidden ones in a walked folder.
+##
+## Org headlines and Markdown headings count when they begin with an open
+## keyword (TODO, NEXT, STARTED, WAITING, HOLD, PROJ), with the SCHEDULED /
+## DEADLINE line under them. The search is Nim's own, on a thread (the editor
+## stays responsive on a large tree): a repository's files are the ones git
+## lists, any other folder is walked. Each entry links to its line (Ctrl+click
+## or C-c C-o follows it); the org-modern pills of the editor draw the
+## keywords, priorities, tags and dates.
 
 import std/[algorithm, locks, os, osproc, streams, strutils]
 import wkbcore
@@ -18,7 +29,6 @@ import wkbcore
 const
   AgendaBuffer* = "*agenda*"
   OpenKeywords = ["TODO", "NEXT", "STARTED", "WAITING", "HOLD", "PROJ"]
-  KeywordAlt = "TODO|NEXT|STARTED|WAITING|HOLD|PROJ"
 
 type
   AgendaItem* = object
@@ -27,6 +37,7 @@ type
     keyword*, priority*, title*: string
     tags*: seq[string]
     scheduled*, deadline*: string
+    code*: bool               ## a `TODO` comment in code, not a headline
 
 # -- parsing ---------------------------------------------------------------------
 
@@ -84,111 +95,196 @@ proc notePlanning(text: string; item: var AgendaItem) =
     if b < 0: continue
     if field == 0: item.scheduled = text[a .. b] else: item.deadline = text[a .. b]
 
+const CStyleExts = [".c", ".h", ".cc", ".cpp", ".hpp", ".cxx", ".m", ".mm",
+  ".js", ".jsx", ".ts", ".tsx", ".java", ".go", ".rs", ".css", ".scss",
+  ".scala", ".swift", ".kt", ".cs", ".php", ".stan"]
+
+proc parseCodeTodo*(path, text: string; item: var AgendaItem): bool =
+  ## A `TODO` comment: the word right after a comment marker (`#`, `//`,
+  ## `--`, `;`, `/*`, `<!--`, `%`, or a ` * ` block-comment line in C-like
+  ## files). A TODO inside a string (`"# TODO"`) or an identifier does not
+  ## count.
+  var k = text.find("TODO")
+  while k >= 0:
+    let after = k + 4
+    if after >= text.len or text[after] notin IdentChars:
+      var m = k - 1
+      while m >= 0 and text[m] in {' ', '\t'}: dec m
+      var mStart = -1                     # where the comment marker starts
+      for mark in ["<!--", "/*", "//", "--", "#", ";", "%"]:
+        if m - mark.len + 1 >= 0 and text[m - mark.len + 1 .. m] == mark:
+          mStart = m - mark.len + 1
+          while mStart > 0 and text[mStart - 1] == mark[0]: dec mStart   # ##, ;;, %%
+          break
+      if mStart < 0 and m >= 0 and text[m] == '*' and
+         text[0 ..< m].strip().len == 0 and
+         path.splitFile.ext.toLowerAscii in CStyleExts:
+        mStart = m
+      var quotes = 0                      # an odd count: the marker is in a string
+      for q in 0 ..< max(mStart, 0):
+        if text[q] == '"' and (q == 0 or text[q - 1] != '\\'): inc quotes
+      if mStart >= 0 and quotes mod 2 == 0 and (mStart == 0 or text[mStart - 1] in {' ', '\t'} or
+                          text[mStart - 1] notin {'"', '\'', '`'} + IdentChars):
+        var rest = text[after .. ^1]
+        if rest.startsWith("("):              # the `(name)` of TODO(name): ...
+          let c = rest.find(')')
+          if c > 0: rest = rest[c + 1 .. ^1]
+        rest = rest.strip(chars = {' ', '\t', ':', '-'})
+        for tail in ["-->", "*/"]:
+          if rest.endsWith(tail): rest = rest[0 ..< rest.len - tail.len].strip()
+        item.keyword = "TODO"
+        item.code = true
+        item.title = rest
+        return true
+    k = text.find("TODO", k + 4)
+
 # -- searching ---------------------------------------------------------------------
+#
+# All in Nim, on every platform: a repository's files come from git (so
+# .gitignore holds, and untracked files count), any other folder is walked;
+# then each file is read here.
 
 proc isAgendaFile(path: string): bool =
   path.splitFile.ext.toLowerAscii in [".org", ".md", ".rmd"]
 
-proc parseToolOutput(output: string): seq[AgendaItem] =
-  ## `path\0NN:text` (a match) and `path\0NN-text` (a line after it), as
-  ## `rg --null` and `grep --null` print them with `-A 2`.
-  var planningOpen = false          # still under the last match's headline
-  for ln in output.splitLines():
-    let z = ln.find('\0')
-    if z < 0: continue
-    let path = ln[0 ..< z]
-    var j = z + 1
-    var num = 0
-    while j < ln.len and ln[j] in Digits:
-      num = num * 10 + ord(ln[j]) - ord('0'); inc j
-    if j >= ln.len or ln[j] notin {':', '-'}: continue
-    let text = ln[j + 1 .. ^1]
-    if ln[j] == ':':
-      var it = AgendaItem(file: path, line: num)
-      if parseHeadline(text, it):
-        result.add it
-        planningOpen = true
-      else:
-        planningOpen = false
-    elif planningOpen and result.len > 0 and result[^1].file == path:
-      let t = text.strip()
-      if t.startsWith("*") or t.startsWith("#"): planningOpen = false
-      else: notePlanning(t, result[^1])
+proc byPlace(a, b: AgendaItem): int = cmp((a.file, a.line), (b.file, b.line))
 
-proc run(exe: string; args: seq[string]): (string, bool) =
+proc gitRoot*(start: string): string =
+  ## The nearest folder from `start` up holding `.git` (a folder, or a file
+  ## in a worktree / submodule); "" outside a repository.
+  var cur = start
+  while cur.len > 0:
+    if dirExists(cur / ".git") or fileExists(cur / ".git"): return cur
+    let up = parentDir(cur)
+    if up == cur or up.len == 0: break
+    cur = up
+
+proc excluded(rel: string; excludes: seq[string]; hidden: bool): bool =
+  ## `rel` (a path under the scanned folder, `/`-separated) is under an
+  ## excluded folder -- or, with `hidden`, under or named a dot-name.
+  let r = "/" & rel
+  if hidden and "/." in r: return true
+  for e in excludes:
+    if "/" & e & "/" in r: return true
+
+proc walkFiles(dir: string; excludes: seq[string]): seq[string] =
+  ## Every file under `dir`, but hidden ones and excluded folders, which are
+  ## not even entered.
+  var stack = @[dir]
+  while stack.len > 0:
+    let d = stack.pop()
+    for kind, path in walkDir(d, skipSpecial = true):
+      let name = path.lastPathPart
+      if name.startsWith(".") or (kind in {pcDir, pcLinkToDir} and name in excludes):
+        continue
+      case kind
+      of pcFile, pcLinkToFile: result.add path
+      of pcDir: stack.add path            # (a linked folder is not followed)
+      else: discard
+
+proc gitFiles(root: string; excludes: seq[string]; ok: var bool): seq[string] =
+  ## The repository's files as git sees them: tracked, plus untracked ones
+  ## .gitignore does not exclude. `ok` false when git cannot say.
+  ok = false
   try:
-    let p = startProcess(exe, args = args, options = {poUsePath})
+    let p = startProcess("git", args = ["-C", root, "ls-files", "-z", "--cached",
+      "--others", "--exclude-standard"], options = {poUsePath, poStdErrToStdOut})
     let outp = p.outputStream.readAll()
     let code = p.waitForExit()
     p.close()
-    (outp, code in [0, 1])          # 1: nothing found
+    if code != 0: return
+    ok = true
+    var last = ""
+    for rel in outp.split('\0'):
+      if rel.len == 0 or rel == last: continue   # (a conflicted file is listed per stage)
+      last = rel
+      if excluded(rel, excludes, hidden = false): continue
+      let path = root / rel
+      if fileExists(path): result.add path     # (tracked, but deleted in the tree)
   except CatchableError, OSError:
-    ("", false)
+    ok = false
 
-proc findRipgrep(): string =
-  result = findExe("rg")
-  if result.len > 0: return
-  for d in [getHomeDir() / ".cargo/bin", "/usr/local/bin", "/opt/homebrew/bin",
-            "/home/linuxbrew/.linuxbrew/bin"]:
-    if fileExists(d / "rg"): return d / "rg"
+proc readText(path: string; text: var string): bool =
+  ## The file's text: false for a large or binary file, or one that cannot
+  ## be read.
+  try:
+    if getFileSize(path) > 2_000_000: return false
+    text = readFile(path)
+  except CatchableError, OSError:
+    return false
+  '\0' notin text[0 ..< min(text.len, 8000)]
 
-proc scanWithNim(dir: string): seq[AgendaItem] =
-  ## No rg, no grep (Windows): read the files here.
-  for path in walkDirRec(dir, skipSpecial = true):
-    if not isAgendaFile(path): continue
-    if "/." in "/" & path.relativePath(dir).replace('\\', '/'): continue   # hidden
-    var lines: seq[string]
-    try: lines = readFile(path).splitLines()
-    except IOError, OSError: continue
-    var i = 0
-    while i < lines.len:
-      var it = AgendaItem(file: path, line: i + 1)
-      if parseHeadline(lines[i], it):
-        for k in i + 1 .. min(i + 2, lines.high):
-          let t = lines[k].strip()
-          if t.startsWith("*") or t.startsWith("#"): break
-          notePlanning(t, it)
-        result.add it
-      inc i
+proc scanHeadlines(path, text: string; items: var seq[AgendaItem]) =
+  ## The open TODO headlines of an org / Markdown text, each with the
+  ## SCHEDULED / DEADLINE line(s) under it.
+  let lines = text.splitLines()
+  for i, ln in lines:
+    if ln.len == 0 or ln[0] notin {'*', '#'}: continue
+    var it = AgendaItem(file: path, line: i + 1)
+    if not parseHeadline(ln, it): continue
+    for k in i + 1 .. min(i + 2, lines.high):
+      let t = lines[k].strip()
+      if t.startsWith("*") or t.startsWith("#"): break
+      notePlanning(t, it)
+    items.add it
 
-proc scanAgenda*(dir: string): seq[AgendaItem] =
-  ## Every open item under `dir`, by file, then line.
-  let pattern = "^(\\*+|#{1,6})[ \\t]+(" & KeywordAlt & ")([ \\t]|$)"
-  let rg = findRipgrep()
-  var done = false
-  if rg.len > 0:
-    let (o, ok) = run(rg, @["--no-heading", "--line-number", "--with-filename",
-      "--null", "--color", "never", "--no-messages", "--glob-case-insensitive",
-      "-g", "*.org", "-g", "*.md", "-g", "*.rmd", "-A", "2", "-e", pattern, dir])
-    if ok: (result = parseToolOutput(o); done = true)
-  if not done and findExe("grep").len > 0:
-    let ere = "^(\\*+|#{1,6})[[:space:]]+(" & KeywordAlt & ")([[:space:]]|$)"
-    let (o, ok) = run("grep", @["-rnIE", "--null", "-A", "2", "--include=*.org",
-      "--include=*.md", "--include=*.Rmd", "--include=*.rmd",
-      "--exclude-dir=.*", "-e", ere, dir])
-    if ok: (result = parseToolOutput(o); done = true)
-  if not done: result = scanWithNim(dir)
-  result.sort(proc (a, b: AgendaItem): int = cmp((a.file, a.line), (b.file, b.line)))
+proc scanComments(path, text: string; items: var seq[AgendaItem]) =
+  ## The `TODO` comments of a code file.
+  if "TODO" notin text: return
+  var n = 0
+  for ln in text.splitLines():
+    inc n
+    if "TODO" notin ln: continue
+    var it = AgendaItem(file: path, line: n)
+    if parseCodeTodo(path, ln, it): items.add it
+
+proc scanFiles(files: seq[string]; code: bool): seq[AgendaItem] =
+  ## Headlines in .org / .md / .Rmd files; with `code`, TODO comments in
+  ## the others.
+  var text: string
+  for path in files:
+    let agenda = isAgendaFile(path)
+    if not (agenda or code) or not readText(path, text): continue
+    if agenda: scanHeadlines(path, text, result)
+    else: scanComments(path, text, result)
+  result.sort(byPlace)
+
+proc scanAgenda*(dir: string; excludes: seq[string] = @[]): seq[AgendaItem] =
+  ## Every open headline under `dir` (a folder walked; hidden ones skipped),
+  ## by file, then line.
+  scanFiles(walkFiles(dir, excludes), code = false)
+
+proc scanRepo*(root: string; excludes: seq[string] = @[]): seq[AgendaItem] =
+  ## A repository's agenda: its TODO headlines and its code's TODO comments,
+  ## in the files git lists (the folder walked when git cannot say).
+  var ok: bool
+  var files = gitFiles(root, excludes, ok)
+  if not ok: files = walkFiles(root, excludes)
+  scanFiles(files, code = true)
 
 # -- the buffer ----------------------------------------------------------------------
 
-proc agendaText*(dir: string; items: seq[AgendaItem]): string =
+proc agendaText*(dir: string; items: seq[AgendaItem]; repo = false): string =
   ## The agenda as org: a heading per file (a link to it), an entry per item
-  ## (a link to its line), planning dates under it.
+  ## (a link to its line), planning dates under it. `repo`: `dir` is a git
+  ## repository, named in the title.
   let home = getHomeDir()
   let shown = if dir.startsWith(home): "~/" & dir[home.len .. ^1] else: dir
   var files = 0
   var last = ""
   for it in items:
     if it.file != last: (inc files; last = it.file)
-  result = "#+TITLE: Agenda\n\n"
+  let where = if repo: " in the repository =" else: " under ="
+  result = "#+TITLE: Agenda" & (if repo: ": " & dir.lastPathPart else: "") & "\n\n"
   if items.len == 0:
-    result.add "No open items under =" & shown & "=.\n"
+    result.add "No open items" & where & shown & "=.\n"
   else:
     result.add $items.len & " open item" & (if items.len == 1: "" else: "s") &
-      " in " & $files & " file" & (if files == 1: "" else: "s") & " under =" &
+      " in " & $files & " file" & (if files == 1: "" else: "s") & where &
       shown & "=.\n"
-  result.add "Ctrl+click an entry to open it; M-x agenda to refresh.\n"
+  result.add "Ctrl+click an entry to open it; M-x agenda to refresh, " &
+    (if repo: "M-x agenda-projects for the project folder.\n"
+     else: "M-x agenda-repo for a repository's.\n")
   last = ""
   for it in items:
     if it.file != last:
@@ -206,27 +302,61 @@ proc agendaText*(dir: string; items: seq[AgendaItem]): string =
     if it.scheduled.len > 0: plan.add "SCHEDULED: " & it.scheduled
     if plan.len > 0: result.add "   " & plan.join("  ") & "\n"
 
+type ScanJob = tuple[dir: string; repo: bool; excludes: seq[string]]
+
 var
   scanLock: Lock
-  scanThread: Thread[string]
+  scanThread: Thread[ScanJob]
   scanBusy: bool                          # a scan runs (main thread's view)
   scanStarted: bool                       # scanThread was created once
   scanReady {.guard: scanLock.}: bool
   scanItems {.guard: scanLock.}: seq[AgendaItem]
+  shownDir: string                        # what the agenda buffer lists
+  shownRepo: bool
+  lastRepo: string                        # the last repository listed
+  jobDir: string                          # what the running scan lists
+  jobRepo: bool
 
-proc scanWorker(dir: string) {.thread.} =
+proc scanWorker(job: ScanJob) {.thread.} =
   {.cast(gcsafe).}:
-    let items = scanAgenda(dir)
+    let items = if job.repo: scanRepo(job.dir, job.excludes)
+                else: scanAgenda(job.dir, job.excludes)
     withLock scanLock:
       scanItems = items
       scanReady = true
 
-proc agendaDir(): string = expandTilde(gAgendaDir).absolutePath()
+proc agendaDir(): string =
+  if gAgendaDir.len == 0: "" else: expandTilde(gAgendaDir).absolutePath()
+
+proc excludes(): seq[string] =
+  for e in gAgendaExclude.split({' ', ',', '\t'}):
+    if e.len > 0: result.add e.strip(chars = {'/'})
+
+proc within(path, dir: string): bool =
+  path == dir or path.startsWith(dir & DirSep)
+
+proc agendaScope*(start, projects: string): tuple[dir: string; repo: bool] =
+  ## The agenda for `start` (a folder): its git repository, unless that is
+  ## inside the project folder `projects` or holds it; else `projects` ("" =
+  ## none).
+  let root = gitRoot(start)
+  let inProjects = projects.len > 0 and root.len > 0 and
+                   (root.within(projects) or projects.within(root))
+  if root.len > 0 and not inProjects: (root, true)
+  elif projects.len > 0 and dirExists(projects): (projects, false)
+  else: ("", false)
 
 proc agendaIndex(app: App): int =
   for i, b in app.buffers:
     if b.filePath == AgendaBuffer: return i
   -1
+
+proc startDir(app: App): string =
+  ## Where the scope is looked up from: the current file's folder, else the
+  ## folder the editor was started in.
+  if app.filePath.len > 0 and not app.filePath.startsWith("*"):
+    parentDir(app.filePath.absolutePath())
+  else: getCurrentDir()
 
 proc setAgendaText(app: var App; text: string) =
   let i = agendaIndex(app)
@@ -235,42 +365,73 @@ proc setAgendaText(app: var App; text: string) =
     let line = app.ed.currentLine
     app.ed.setText(text)
     app.ed.markSaved()
-    app.ed.gotoLine(min(line, app.ed.getLineCount() - 1), 0)
+    app.ed.gotoLine(min(line, app.ed.getLineCount() - 1) + 1, 0)   # gotoLine is 1-based
     app.syncActive()
   else:
     app.buffers[i].ed.setText(text)
     app.buffers[i].ed.markSaved()
 
-proc startScan(app: var App) =
-  if scanBusy: return
+proc scanningText(dir: string; repo: bool): string =
+  "#+TITLE: Agenda" & (if repo: ": " & dir.lastPathPart else: "") &
+    "\n\nScanning " & dir & " ...\n"
+
+proc startScan(app: var App; dir: string; repo: bool) =
+  shownDir = dir; shownRepo = repo
+  if repo: lastRepo = dir
+  if scanBusy: return         # agendaTick restarts it for the new folder
   scanBusy = true
   if scanStarted: joinThread(scanThread)  # (the previous one has finished)
   scanStarted = true
-  createThread(scanThread, scanWorker, agendaDir())
-  app.msg = "agenda: scanning " & gAgendaDir & " ..."
+  jobDir = dir; jobRepo = repo
+  createThread(scanThread, scanWorker, (dir, repo, excludes()))
+  app.msg = "agenda: scanning " & dir & " ..."
 
-proc openAgenda*(app: var App) =
-  ## M-x agenda: show the agenda buffer (made if needed) and rescan.
-  if gAgendaDir.len == 0:
-    app.msg = "agenda: no project folder -- setOpt(\"gAgendaDir\", \"~/...\") in config.nim"
-    return
-  if not dirExists(agendaDir()):
-    app.msg = "agenda: no such folder: " & gAgendaDir; return
+proc showAgenda(app: var App; dir: string; repo: bool) =
   let i = agendaIndex(app)
   if i >= 0: switchToBuffer(app, i)
-  else: showInfoBuffer(app, "agenda", "#+TITLE: Agenda\n\nScanning " & gAgendaDir & " ...\n")
-  startScan(app)
+  else: showInfoBuffer(app, "agenda", scanningText(dir, repo))
+  startScan(app, dir, repo)
+
+proc openAgenda*(app: var App) =
+  ## M-x agenda: the agenda of where you are (see the module doc), made if
+  ## needed, rescanned. From the agenda itself it refreshes what it lists.
+  if app.filePath == AgendaBuffer and shownDir.len > 0:
+    startScan(app, shownDir, shownRepo); return
+  let (dir, repo) = agendaScope(startDir(app), agendaDir())
+  if dir.len == 0:
+    app.msg = "agenda: not in a repository, and no project folder -- " &
+              "setOpt(\"gAgendaDir\", \"~/...\") in config.nim"
+    return
+  showAgenda(app, dir, repo)
+
+proc openAgendaProjects*(app: var App) =
+  ## M-x agenda-projects: the project folder's agenda, wherever you are.
+  let dir = agendaDir()
+  if dir.len == 0:
+    app.msg = "agenda: no project folder -- setOpt(\"gAgendaDir\", \"~/...\") in config.nim"
+  elif not dirExists(dir): app.msg = "agenda: no such folder: " & gAgendaDir
+  else: showAgenda(app, dir, false)
+
+proc openAgendaRepo*(app: var App) =
+  ## M-x agenda-repo: the current file's repository (from the agenda, the one
+  ## last listed; else the start folder's).
+  var root = ""
+  if app.filePath == AgendaBuffer: root = lastRepo
+  if root.len == 0: root = gitRoot(startDir(app))
+  if root.len == 0: app.msg = "agenda: not in a git repository"
+  else: showAgenda(app, root, true)
 
 proc agendaAtStartup*(app: var App) =
-  ## With a project folder set, the untouched welcome scratch of a start with
-  ## no file becomes the agenda.
-  if gAgendaDir.len == 0 or not dirExists(agendaDir()): return
+  ## A start with no file, in a repository or with a project folder set: the
+  ## untouched welcome scratch becomes the agenda.
   if app.buffers.len != 1 or app.filePath.len > 0 or app.ed.changed: return
+  let (dir, repo) = agendaScope(getCurrentDir(), agendaDir())
+  if dir.len == 0: return
   app.filePath = AgendaBuffer
-  app.ed.setText("#+TITLE: Agenda\n\nScanning " & gAgendaDir & " ...\n")
+  app.ed.setText(scanningText(dir, repo))
   app.ed.markSaved()
   app.syncActive()
-  startScan(app)
+  startScan(app, dir, repo)
 
 proc agendaTick*(app: var App): bool =
   ## Put a finished scan in the buffer; true when it did (redraw).
@@ -284,7 +445,10 @@ proc agendaTick*(app: var App): bool =
       items = move scanItems
   if not ready: return false
   scanBusy = false
-  setAgendaText(app, agendaText(agendaDir(), items))
+  if (jobDir, jobRepo) != (shownDir, shownRepo):   # switched while it ran
+    startScan(app, shownDir, shownRepo)
+    return false
+  setAgendaText(app, agendaText(jobDir, items, jobRepo))
   app.msg = "agenda: " & $items.len & " open item" & (if items.len == 1: "" else: "s")
   true
 

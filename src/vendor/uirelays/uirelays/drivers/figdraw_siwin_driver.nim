@@ -990,13 +990,22 @@ proc figSetWindowTitle(title: string) =
   if not appWindow.isNil and appWindow.opened:
     appWindow.title = title
 
+var lastPutText: string   ## what we last put on the clipboard
+
 proc figGetClipboardText(): string =
-  if appWindow.isNil: ""
-  else: appWindow.clipboard.text
+  ## The clipboard's text. On Wayland, siwin reads "" for our own selection
+  ## until the compositor offers it back to us -- GNOME may not do that for a
+  ## while -- so a copy then paste in this window (vim's `yy` `p`) got nothing.
+  ## Then the text we put is the answer; another app's copy comes with a real
+  ## offer and is read as usual.
+  if appWindow.isNil: return ""
+  result = appWindow.clipboard.text
+  if result.len == 0: result = lastPutText
 
 proc figPutClipboardText(text: string) =
   if not appWindow.isNil:
     appWindow.clipboard.text = text
+    lastPutText = text
 
 proc pumpWindowEvents() =
   if not appWindow.isNil and appWindow.opened:

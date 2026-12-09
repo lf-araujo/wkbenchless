@@ -83,6 +83,7 @@ type
     docLang*: string                      ## the buffer's LSP languageId ("" = none)
     font*: Font
     bigFont*: Font                        ## larger font for org headers/headings
+    headingFonts*: array[3, Font]         ## org * / ** / *** headings, each a step smaller
     fontSize*: int                        ## desired editor font size (host applies)
     filePath*, msg*: string
     activeDiskMtime*: times.Time          ## mtime of app.filePath at last load/save
@@ -134,6 +135,10 @@ type
     vimEnabled*: bool                     ## modal (vim) editing
     vimMode*: VimMode
     vimPending*: string                   ## pending operator/prefix (d, g, y)
+    vimCountStr*: string                  ## a count being typed (3j, 2dd)
+    vimHadCount*: bool                    ## the command now running had a count
+    vimAnchor*: int                       ## visual mode: where the selection began
+    vimEol*: bool                         ## after $: j/k go to the line ends
     sessionHidden*: bool                  ## bottom panel hidden (x on the tab bar)
     terminals*: seq[Terminal]             ## standalone terminals (bash, claude, ...), one tab each
     termActive*: int                      ## index into `terminals` shown now, -1 if none
@@ -177,7 +182,7 @@ type
   ExportTarget* = tuple[id, label, cmd: string]   ## palette entry: id -> command
   SearchMode* = enum smFind, smReplace
   SearchField* = enum sfQuery, sfReplace
-  VimMode* = enum vmNormal, vmInsert
+  VimMode* = enum vmNormal, vmInsert, vmVisual, vmVisualLine
   BufferState* = object
     ed*: SynEdit
     filePath*, docLang*: string
@@ -859,6 +864,7 @@ proc openFile*(app: var App; path: string) =
   when defined(wkbMatter): wkbmatter.install(ed)
   ed.theme = app.ed.theme      # inherit the active theme so new buffers match
   ed.bigFont = app.bigFont
+  ed.headingFonts = app.headingFonts
   ed.setEmphasisFonts(app.ed.boldFont, app.ed.italicFont,
                       app.ed.boldItalicFont, app.ed.captionFont)
   ed.theme.fg[TokenClass.Link] = color(96, 160, 255)
@@ -898,6 +904,7 @@ proc showInfoBuffer*(app: var App; name, text: string) =
     ed.theme = app.ed.theme
     ed.showLineNumbers = false
     ed.bigFont = app.bigFont
+    ed.headingFonts = app.headingFonts
     ed.setEmphasisFonts(app.ed.boldFont, app.ed.italicFont,
                         app.ed.boldItalicFont, app.ed.captionFont)
     ed.lang = langOrg
@@ -1079,12 +1086,18 @@ proc paletteEntries*(app: App): seq[tuple[id, label: string]] =
       result.add (t.id, t.label)
 
 # -- objects / help panes --------------------------------------------------
+proc cursorByte*(app: App): int =
+  ## The cursor's byte offset in its line, to index `getLineText` with
+  ## (`currentCol` counts graphemes, and is the column a vertical move aims
+  ## for, not necessarily where the cursor is).
+  app.ed.cursor - app.ed.lineStart(app.ed.currentLine)
+
 proc isWordChar(c: char): bool = c in {'a'..'z', 'A'..'Z', '0'..'9', '_', '.'}
 
 proc wordAtCursor*(app: App): string =
   let line = app.ed.getLineText(app.ed.currentLine)
   if line.len == 0: return ""
-  var a = min(app.ed.currentCol, line.len - 1)
+  var a = min(app.cursorByte, line.len - 1)
   if not isWordChar(line[a]) and a > 0: dec a   # cursor just past a word
   if not isWordChar(line[a]): return ""
   var s = a
@@ -1796,7 +1809,7 @@ proc unfoldAllSrc*(app: var App) =
 
 proc linkAtCursor*(app: App): string =
   ## The org link target under the cursor, or "" (for plain-click activation).
-  orgLinkAt(app.ed.getLineText(app.ed.currentLine), app.ed.currentCol)
+  orgLinkAt(app.ed.getLineText(app.ed.currentLine), app.cursorByte)
 
 const editableExts = [".org", ".md", ".markdown", ".txt", ".text", ".nim", ".nims",
   ".py", ".pyw", ".r", ".jl", ".el", ".lisp", ".c", ".h", ".cpp", ".hpp", ".cc",
@@ -1816,7 +1829,7 @@ proc openLink*(app: var App) =
   ## IN wkbenchless (like org-open-at-point in Emacs); a URL, mailto, or a
   ## non-text file (pdf, image, ...) hands off to the system opener. `file:` is
   ## optional -- a bare relative/absolute path is treated as a file link too.
-  let target = orgLinkAt(app.ed.getLineText(app.ed.currentLine), app.ed.currentCol)
+  let target = orgLinkAt(app.ed.getLineText(app.ed.currentLine), app.cursorByte)
   if target.len == 0: app.msg = "no link at cursor"; return
 
   # URLs and mailto go straight to the system handler.
@@ -1838,7 +1851,7 @@ proc openLink*(app: var App) =
   if t.splitFile.ext.toLowerAscii in editableExts:
     openFile(app, t)                     # open in the editor
     if anchor.len > 0:
-      try: app.ed.gotoLine(parseInt(anchor.strip(chars = {'*', ' '})) - 1, 0)
+      try: app.ed.gotoLine(parseInt(anchor.strip(chars = {'*', ' '})), 0)   # 1-based, like the anchor
       except ValueError: discard         # (heading anchors: jump left to future work)
     app.msg = "opened " & extractFilename(t)
   else:
@@ -2578,7 +2591,7 @@ proc historyCmd*(app: var App) =
 proc citeHistory*(app: var App) =
   ## What we wrote about the citekey at point, over time: every snapshot's
   ## paragraphs citing it, newest first.
-  let key = keyAtPoint(app.ed.getLineText(app.ed.currentLine), app.ed.currentCol)
+  let key = keyAtPoint(app.ed.getLineText(app.ed.currentLine), app.cursorByte)
   if key.len == 0:
     app.msg = "cite-history: put the cursor on a [cite:@key] citation"; return
   var outp = "Cite history: @" & key & "\n"
@@ -3719,6 +3732,7 @@ proc reloadConfig*(app: var App) =
 # -- terminal / panel ------------------------------------------------------
 var gTerminalDir*: string   ## config override for the terminal cwd ("" = auto)
 var gAgendaDir*: string     ## the project folder the agenda scans ("" = no agenda)
+var gAgendaExclude* = "vendor node_modules third_party"  ## folders the agenda skips
 
 proc projectRoot*(app: App): string =
   ## The nearest ancestor of the current file that contains .git (else the
@@ -3781,132 +3795,505 @@ proc togglePanel*(app: var App) =
   app.msg = "panel " & (if app.sessionHidden: "hidden" else: "shown")
 
 # -- vim mode --------------------------------------------------------------
-proc vimGoto(app: var App; line, col: int) =
-  let ln = clamp(line, 0, max(0, app.ed.getLineCount() - 1))
-  let ll = app.ed.getLineText(ln).len
-  app.ed.gotoLine(ln, clamp(col, 0, ll))
+# Normal, Insert, Visual (v) and Visual Line (V). Positions are buffer offsets
+# and columns count characters, so lines with multibyte text work; moves go
+# through `moveCaret`, which scrolls only as far as the caret needs (up/down
+# keep aiming at the column they started from, as vim's j/k do).
 
-proc vimMove(app: var App; dLine, dCol: int) =
-  vimGoto(app, app.ed.currentLine + dLine, app.ed.currentCol + dCol)
+proc vimLineEnd(app: App; line: int): int =
+  ## Offset of the end of 0-based `line` (its '\L', or the buffer's end).
+  app.ed.lineStart(line) + app.ed.getLineText(line).len
+
+proc vimNormalClamp(app: App; pos: int): int =
+  ## Normal and visual modes sit ON a character, never past the last one
+  ## (an empty line is the exception: there is nothing to sit on).
+  let line = app.ed.lineOfOffset(pos)
+  let a = app.ed.lineStart(line)
+  let e = vimLineEnd(app, line)
+  if e > a and pos >= e: app.ed.prevCharOffset(e) else: pos
+
+proc vimUpdateVisual(app: var App) =
+  ## Re-draw the selection from the anchor to the caret (inclusive), or whole
+  ## lines in Visual Line.
+  let c = app.ed.caret
+  case app.vimMode
+  of vmVisual:
+    let a = min(app.vimAnchor, c)
+    let b = max(app.vimAnchor, c)
+    app.ed.setSelection(a, max(a, app.ed.nextCharOffset(b) - 1))
+  of vmVisualLine:
+    let l1 = min(app.ed.lineOfOffset(app.vimAnchor), app.ed.lineOfOffset(c))
+    let l2 = max(app.ed.lineOfOffset(app.vimAnchor), app.ed.lineOfOffset(c))
+    let e = vimLineEnd(app, l2)
+    app.ed.setSelection(app.ed.lineStart(l1), if e > app.ed.lineStart(l1): e - 1 else: e)
+  else: discard
+
+proc vimPut(app: var App; pos: int; keepColumn = false) =
+  ## Move the caret (clamped as the mode wants) and follow with the selection.
+  let p = if app.vimMode == vmInsert: pos else: vimNormalClamp(app, pos)
+  if not keepColumn: app.vimEol = false        # a sideways move ends "stick to $"
+  app.ed.moveCaret(p, keepColumn)
+  vimUpdateVisual(app)
+
+proc vimVertical(app: var App; dLines: int) =
+  ## j / k: the same column (the one the run of j/k started from) on the line
+  ## `dLines` away, or the end of a shorter line.
+  let line = clamp(app.ed.currentLine + dLines, 0, app.ed.getLineCount() - 1)
+  let target = if app.vimEol: vimLineEnd(app, line)        # after $: line ends
+               else: app.ed.columnOffset(line, app.ed.currentCol)
+  vimPut(app, target, keepColumn = true)
+
+proc vimHorizontal(app: var App; n: int) =
+  ## h / l: within the line only.
+  var p = app.ed.caret
+  let line = app.ed.currentLine
+  let a = app.ed.lineStart(line)
+  let e = vimLineEnd(app, line)
+  for _ in 0 ..< abs(n):
+    if n < 0:
+      if p > a: p = app.ed.prevCharOffset(p)
+    elif p < e: p = app.ed.nextCharOffset(p)
+  vimPut(app, p)
+
+proc vimGotoLine(app: var App; line: int) =
+  ## gg / G: the line's first non-blank.
+  let ln = clamp(line, 0, app.ed.getLineCount() - 1)
+  let t = app.ed.getLineText(ln)
+  var i = 0
+  while i < t.len and t[i] in {' ', '\t'}: inc i
+  vimPut(app, app.ed.lineStart(ln) + i)
 
 proc vimFirstNonBlank(app: var App) =
-  let line = app.ed.getLineText(app.ed.currentLine)
-  var i = 0
-  while i < line.len and line[i] in {' ', '\t'}: inc i
-  vimGoto(app, app.ed.currentLine, i)
+  vimGotoLine(app, app.ed.currentLine)
 
 proc vimToEol(app: var App; append = false) =
-  let ll = app.ed.getLineText(app.ed.currentLine).len
-  vimGoto(app, app.ed.currentLine, if append: ll else: max(0, ll - 1))
+  ## $ (on the last character) or, for A, past it.
+  let e = vimLineEnd(app, app.ed.currentLine)
+  if append: app.ed.moveCaret(e) else: vimPut(app, e)
+  app.vimEol = true                        # j/k after $ stay at the line end
 
-proc isVimWord(c: char): bool = c in {'a'..'z', 'A'..'Z', '0'..'9', '_'}
+proc isVimWord(c: char): bool = c in {'a'..'z', 'A'..'Z', '0'..'9', '_'} or ord(c) >= 0x80
 
-proc vimWordForward(app: var App) =
-  let line = app.ed.getLineText(app.ed.currentLine)
-  var i = app.ed.currentCol
-  if i < line.len and isVimWord(line[i]):
-    while i < line.len and isVimWord(line[i]): inc i
-  while i < line.len and line[i] in {' ', '\t'}: inc i
-  if i >= line.len and app.ed.currentLine < app.ed.getLineCount() - 1:
-    vimGoto(app, app.ed.currentLine + 1, 0)
+proc vimCharClass(c: char): int =
+  ## 0 blank / newline, 1 word, 2 punctuation: a vim word is a run of one class.
+  if c in {' ', '\t', '\L'}: 0 elif isVimWord(c): 1 else: 2
+
+proc vimText(app: App; p: int): char =
+  if p >= app.ed.len: '\L' else: app.ed[p]
+
+proc vimWordForwardPos(app: App; start: int): int =
+  ## w: the start of the next word (across lines; an empty line counts).
+  var p = start
+  let n = app.ed.len
+  let cls = vimCharClass(vimText(app, p))
+  if cls != 0:
+    while p < n and vimCharClass(vimText(app, p)) == cls: inc p
+  while p < n:
+    let c = vimText(app, p)
+    if c == '\L' and p + 1 <= n and vimText(app, p + 1) == '\L': return p + 1
+    if vimCharClass(c) != 0: break
+    inc p
+  p
+
+proc vimWordEndPos(app: App; start: int): int =
+  ## e: the end of this word, or of the next one when already at an end.
+  var p = start + 1
+  let n = app.ed.len
+  while p < n and vimCharClass(vimText(app, p)) == 0: inc p
+  let cls = vimCharClass(vimText(app, p))
+  while p + 1 < n and vimCharClass(vimText(app, p + 1)) == cls: inc p
+  min(p, max(0, n - 1))
+
+proc vimWordBackwardPos(app: App; start: int): int =
+  ## b: the start of this word, or of the previous one when already at a start.
+  var p = start - 1
+  while p > 0 and vimCharClass(vimText(app, p)) == 0: dec p
+  let cls = vimCharClass(vimText(app, p))
+  while p > 0 and vimCharClass(vimText(app, p - 1)) == cls: dec p
+  max(0, p)
+
+proc vimCount(app: var App): int =
+  ## The count typed before a command (1 when none), consumed.
+  result = 1
+  if app.vimCountStr.len > 0:
+    try: result = max(1, parseInt(app.vimCountStr)) except ValueError: discard
+  app.vimCountStr = ""
+
+proc vimYank(app: var App; text: string) =
+  ## The register is the system clipboard; a linewise yank ends in '\n'.
+  putClipboardText(text)
+
+proc vimLinesText(app: App; l1, l2: int): string =
+  for l in l1 .. l2: result.add app.ed.getLineText(l) & "\n"
+
+proc vimDeleteRange(app: var App; a, b: int; yank = true) =
+  ## Delete [a, b) (charwise), yanking it first.
+  if b <= a: return
+  app.ed.setSelection(a, b - 1)
+  if yank: vimYank(app, app.ed.getSelectedText())
+  app.ed.deleteSelection()
+  app.ed.moveCaret(a)
+
+proc vimDeleteLines(app: var App; l1, l2: int) =
+  ## dd / Vd: yank the lines, then delete them.
+  ## One edit, so one `u` brings them all back.
+  vimYank(app, vimLinesText(app, l1, l2))
+  let e = vimLineEnd(app, l2)
+  if e < app.ed.len:                              # take the lines and their '\L'
+    vimDeleteRange(app, app.ed.lineStart(l1), e + 1, yank = false)
+  elif l1 > 0:                                    # the last line: the '\L' before it
+    vimDeleteRange(app, app.ed.lineStart(l1) - 1, e, yank = false)
+  else:                                           # the whole buffer
+    vimDeleteRange(app, 0, e, yank = false)
+  vimGotoLine(app, min(l1, app.ed.getLineCount() - 1))
+
+proc vimMotionEnd(app: var App; motion: char; n: int): int =
+  ## Where an operator's motion (d{motion}, y{motion}, c{motion}) ends, -1 if
+  ## it is not one: exclusive, as in vim.
+  var p = app.ed.caret
+  case motion
+  of 'w':
+    for _ in 0 ..< n: p = vimWordForwardPos(app, p)
+    # dw at the last word of a line stops at the line's end, as in vim
+    let e = vimLineEnd(app, app.ed.currentLine)
+    if p > e and app.ed.caret < e: p = e
+  of 'e':
+    for _ in 0 ..< n: p = vimWordEndPos(app, p)
+    p = app.ed.nextCharOffset(p)
+  of '$': p = vimLineEnd(app, app.ed.currentLine)
+  of 'l': p = min(vimLineEnd(app, app.ed.currentLine), p + n)
+  else: p = -1
+  p
+
+proc vimEnterVisual(app: var App; mode: VimMode) =
+  app.vimMode = mode
+  app.vimAnchor = app.ed.caret
+  vimUpdateVisual(app)
+
+proc vimLeaveVisual(app: var App) =
+  app.vimMode = vmNormal
+  app.ed.deselect()
+
+proc vimSelectionRange(app: App): (int, int) =
+  ## The visual selection as [a, b) offsets.
+  let c = app.ed.caret
+  if app.vimMode == vmVisualLine:
+    let l1 = min(app.ed.lineOfOffset(app.vimAnchor), app.ed.lineOfOffset(c))
+    let l2 = max(app.ed.lineOfOffset(app.vimAnchor), app.ed.lineOfOffset(c))
+    (l1, l2)
   else:
-    vimGoto(app, app.ed.currentLine, i)
+    let a = min(app.vimAnchor, c)
+    (a, app.ed.nextCharOffset(max(app.vimAnchor, c)))
 
-proc vimWordBackward(app: var App) =
-  let line = app.ed.getLineText(app.ed.currentLine)
-  var i = app.ed.currentCol - 1
-  while i > 0 and line[i] in {' ', '\t'}: dec i
-  while i > 0 and isVimWord(line[i - 1]): dec i
-  vimGoto(app, app.ed.currentLine, max(0, i))
+proc vimVisualOperator(app: var App; op: char) =
+  ## d / x / y / c on the visual selection.
+  let (a, b) = vimSelectionRange(app)
+  let lines = app.vimMode == vmVisualLine
+  app.ed.deselect()
+  app.vimMode = vmNormal
+  case op
+  of 'y':
+    if lines:
+      vimYank(app, vimLinesText(app, a, b))
+      vimGotoLine(app, a)
+    else:
+      app.ed.setSelection(a, b - 1)
+      vimYank(app, app.ed.getSelectedText())
+      app.ed.deselect()
+      vimPut(app, a)
+  of 'd', 'x':
+    if lines: vimDeleteLines(app, a, b)
+    else: vimDeleteRange(app, a, b); vimPut(app, a)
+  of 'c':
+    if lines:
+      vimYank(app, vimLinesText(app, a, b))
+      vimDeleteRange(app, app.ed.lineStart(a), vimLineEnd(app, b), yank = false)
+    else: vimDeleteRange(app, a, b)
+    app.vimMode = vmInsert
+  else: discard
 
-proc vimDeleteN(app: var App; n: int) =
-  for _ in 0 ..< max(0, n): app.ed.deleteKey()
+proc vimPaste(app: var App; before: bool) =
+  ## p / P: a linewise register goes on its own line(s) below / above.
+  let text = getClipboardText()
+  if text.len == 0: return
+  if text.endsWith("\n"):
+    let line = app.ed.currentLine
+    if before:
+      app.ed.moveCaret(app.ed.lineStart(line))
+      app.ed.insertText(text)
+      vimGotoLine(app, line)
+    else:
+      app.ed.moveCaret(vimLineEnd(app, line))
+      app.ed.insertText("\n" & text[0 ..< text.len - 1])
+      vimGotoLine(app, line + 1)
+  else:
+    let at = if before or app.ed.caret >= vimLineEnd(app, app.ed.currentLine): app.ed.caret
+             else: app.ed.nextCharOffset(app.ed.caret)
+    app.ed.moveCaret(at)
+    app.ed.insertText(text)
+    vimPut(app, app.ed.prevCharOffset(app.ed.caret))
 
-proc vimDeleteToEol(app: var App) =
-  vimDeleteN(app, app.ed.getLineText(app.ed.currentLine).len - app.ed.currentCol)
+proc vimMotion(app: var App; c: char; n: int): bool =
+  ## The moves shared by Normal and Visual; true if `c` was one.
+  result = true
+  case c
+  of 'h': vimHorizontal(app, -n)
+  of 'l', ' ': vimHorizontal(app, n)
+  of 'j': vimVertical(app, n)
+  of 'k': vimVertical(app, -n)
+  of 'w':
+    var p = app.ed.caret
+    for _ in 0 ..< n: p = vimWordForwardPos(app, p)
+    vimPut(app, p)
+  of 'b':
+    var p = app.ed.caret
+    for _ in 0 ..< n: p = vimWordBackwardPos(app, p)
+    vimPut(app, p)
+  of 'e':
+    var p = app.ed.caret
+    for _ in 0 ..< n: p = vimWordEndPos(app, p)
+    vimPut(app, p)
+  of '0': vimPut(app, app.ed.lineStart(app.ed.currentLine))
+  of '^': vimFirstNonBlank(app)
+  of '$': vimToEol(app)
+  of 'G': vimGotoLine(app, if app.vimHadCount: n - 1 else: app.ed.getLineCount() - 1)
+  else: result = false
 
-proc vimDeleteWord(app: var App) =
-  let line = app.ed.getLineText(app.ed.currentLine)
-  var i = app.ed.currentCol
-  if i < line.len and isVimWord(line[i]):
-    while i < line.len and isVimWord(line[i]): inc i
-  while i < line.len and line[i] in {' ', '\t'}: inc i
-  vimDeleteN(app, i - app.ed.currentCol)
+proc vimWordObject(app: App; around, big: bool): (int, int) =
+  ## iw / aw (iW / aW: blank-separated WORDs) as [a, b) on the caret's line:
+  ## the run of one character class under the caret; `around` adds the blanks
+  ## after it (or, at the line's end, before it), or for a run of blanks the
+  ## word after them.
+  let line = app.ed.currentLine
+  let ls = app.ed.lineStart(line)
+  let le = vimLineEnd(app, line)
+  if le == ls: return (ls, ls)
+  proc cls(c: char): int =
+    let k = vimCharClass(c)
+    if big and k != 0: 1 else: k
+  let p = min(app.ed.caret, le - 1)
+  let k = cls(vimText(app, p))
+  var a = p
+  while a > ls and cls(vimText(app, a - 1)) == k: dec a
+  var b = p
+  while b < le and cls(vimText(app, b)) == k: inc b
+  if around:
+    if k != 0:
+      var t = b
+      while t < le and cls(vimText(app, t)) == 0: inc t
+      if t > b: b = t
+      else:
+        while a > ls and cls(vimText(app, a - 1)) == 0: dec a
+    elif b < le:
+      let k2 = cls(vimText(app, b))
+      while b < le and cls(vimText(app, b)) == k2: inc b
+  (a, b)
 
-proc vimYankLine(app: var App) =
-  putClipboardText(app.ed.getLineText(app.ed.currentLine) & "\n")
+proc vimBlankLine(app: App; line: int): bool =
+  app.ed.getLineText(line).strip().len == 0
+
+proc vimParagraphObject(app: App; around: bool): (int, int) =
+  ## ip / ap as a line range: the run of non-blank (or blank) lines around
+  ## the caret; `around` adds the blank lines after it (at the end of the
+  ## buffer, those before it), or for blank lines the paragraph after them.
+  let last = app.ed.getLineCount() - 1
+  let cur = app.ed.currentLine
+  let b = vimBlankLine(app, cur)
+  var l1 = cur
+  var l2 = cur
+  while l1 > 0 and vimBlankLine(app, l1 - 1) == b: dec l1
+  while l2 < last and vimBlankLine(app, l2 + 1) == b: inc l2
+  if around:
+    var t = l2
+    if not b:
+      while t < last and vimBlankLine(app, t + 1): inc t
+      if t > l2: l2 = t
+      else:
+        while l1 > 0 and vimBlankLine(app, l1 - 1): dec l1
+    else:
+      while t < last and not vimBlankLine(app, t + 1): inc t
+      l2 = t
+  (l1, l2)
+
+proc vimTextObject(app: var App; who: char; around: bool; obj: char) =
+  ## A text object after `v` (who = 'v': select it) or an operator (d / y / c).
+  case obj
+  of 'w', 'W':
+    let (a, b) = vimWordObject(app, around, big = obj == 'W')
+    if b <= a: return
+    if who == 'v':
+      app.vimMode = vmVisual
+      app.vimAnchor = a
+      vimPut(app, app.ed.prevCharOffset(b))
+      return
+    case who
+    of 'd': vimDeleteRange(app, a, b); vimPut(app, app.ed.caret)
+    of 'y':
+      app.ed.setSelection(a, b - 1)
+      vimYank(app, app.ed.getSelectedText())
+      app.ed.deselect()
+      vimPut(app, a)
+    of 'c': vimDeleteRange(app, a, b); app.vimMode = vmInsert
+    else: discard
+  of 'p':
+    let (l1, l2) = vimParagraphObject(app, around)
+    if who == 'v':                               # vip is linewise, as in vim
+      app.vimMode = vmVisualLine
+      app.vimAnchor = app.ed.lineStart(l1)
+      vimPut(app, app.ed.lineStart(l2))
+      return
+    case who
+    of 'd': vimDeleteLines(app, l1, l2)
+    of 'y': vimYank(app, vimLinesText(app, l1, l2)); vimGotoLine(app, l1)
+    of 'c':
+      vimYank(app, vimLinesText(app, l1, l2))
+      vimDeleteRange(app, app.ed.lineStart(l1), vimLineEnd(app, l2), yank = false)
+      app.vimMode = vmInsert
+    else: discard
+  else: discard
 
 proc vimNormalChar(app: var App; c: char) =
-  case app.vimPending
-  of "d":
+  # a count: 3j, 2dd ('0' alone is a motion)
+  if c in {'1'..'9'} or (c == '0' and app.vimCountStr.len > 0):
+    app.vimCountStr.add c
+    return
+  app.vimHadCount = app.vimCountStr.len > 0
+  let n = vimCount(app)
+  let visual = app.vimMode in {vmVisual, vmVisualLine}
+  # the second key of g?, d?, y?, c?
+  let pending = app.vimPending
+  if pending.len > 0:
     app.vimPending = ""
-    case c
-    of 'd': vimYankLine(app); app.ed.deleteLine()
-    of 'w': vimDeleteWord(app)
-    of '$': vimDeleteToEol(app)
+    if pending == "g":
+      if c == 'g': vimGotoLine(app, if app.vimHadCount: n - 1 else: 0)
+      return
+    if pending.len == 2:                            # di / ya / vi ...: `c` names the object
+      vimTextObject(app, pending[0], pending[1] == 'a', c)
+      return
+    let op = pending[0]
+    if c in {'i', 'a'}:                             # d / y / c, then a text object
+      app.vimPending = pending & c
+      return
+    if c == op:                                     # dd yy cc: whole lines
+      let l1 = app.ed.currentLine
+      let l2 = min(l1 + n - 1, app.ed.getLineCount() - 1)
+      case op
+      of 'd': vimDeleteLines(app, l1, l2)
+      of 'y': vimYank(app, vimLinesText(app, l1, l2))
+      of 'c':
+        vimYank(app, vimLinesText(app, l1, l2))
+        let t = app.ed.getLineText(l1)
+        var ind = 0
+        while ind < t.len and t[ind] in {' ', '\t'}: inc ind
+        vimDeleteRange(app, app.ed.lineStart(l1) + ind, vimLineEnd(app, l2), yank = false)
+        app.vimMode = vmInsert
+      else: discard
+      return
+    # cw acts like ce (vim's exception)
+    let m = if op == 'c' and c == 'w': 'e' else: c
+    let e = vimMotionEnd(app, m, n)
+    if e < 0: return
+    let a = app.ed.caret
+    case op
+    of 'd': vimDeleteRange(app, a, e); vimPut(app, app.ed.caret)
+    of 'y':
+      app.ed.setSelection(a, e - 1); vimYank(app, app.ed.getSelectedText())
+      app.ed.deselect(); vimPut(app, a)
+    of 'c': vimDeleteRange(app, a, e); app.vimMode = vmInsert
     else: discard
     return
-  of "g":
-    app.vimPending = ""
-    if c == 'g': vimGoto(app, 0, 0)
+  if vimMotion(app, c, n): return
+  if visual:
+    case c
+    of 'd', 'x', 'y', 'c': vimVisualOperator(app, c)
+    of 's': vimVisualOperator(app, 'c')
+    of 'o':                                        # the other end
+      let a = app.vimAnchor
+      app.vimAnchor = app.ed.caret
+      vimPut(app, a)
+    of 'v':
+      if app.vimMode == vmVisual: vimLeaveVisual(app)
+      else: (app.vimMode = vmVisual; vimUpdateVisual(app))
+    of 'V':
+      if app.vimMode == vmVisualLine: vimLeaveVisual(app)
+      else: (app.vimMode = vmVisualLine; vimUpdateVisual(app))
+    of 'g': app.vimPending = "g"
+    of 'i', 'a': app.vimPending = "v" & c          # vip, vaw ...
+    of 'p', 'P':
+      let (a, b) = vimSelectionRange(app)
+      let lines = app.vimMode == vmVisualLine
+      app.ed.deselect(); app.vimMode = vmNormal
+      if lines: vimDeleteRange(app, app.ed.lineStart(a), vimLineEnd(app, b), yank = false)
+      else: vimDeleteRange(app, a, b, yank = false)
+      app.ed.insertText(getClipboardText())
+    else: discard
     return
-  of "y":
-    app.vimPending = ""
-    if c == 'y': vimYankLine(app)
-    return
-  else: discard
   case c
-  of 'h': vimMove(app, 0, -1)
-  of 'l': vimMove(app, 0, 1)
-  of 'j': vimMove(app, 1, 0)
-  of 'k': vimMove(app, -1, 0)
-  of 'w': vimWordForward(app)
-  of 'b': vimWordBackward(app)
-  of '0': vimGoto(app, app.ed.currentLine, 0)
-  of '$': vimToEol(app)
-  of '^': vimFirstNonBlank(app)
-  of 'G': vimGoto(app, app.ed.getLineCount() - 1, 0)
-  of 'g': app.vimPending = "g"
-  of 'd': app.vimPending = "d"
-  of 'y': app.vimPending = "y"
-  of 'D': vimDeleteToEol(app)
-  of 'x': app.ed.deleteKey()
+  of 'g', 'd', 'y', 'c':
+    app.vimPending = $c
+  of 'D': vimDeleteRange(app, app.ed.caret, vimLineEnd(app, app.ed.currentLine)); vimPut(app, app.ed.caret)
+  of 'C': vimDeleteRange(app, app.ed.caret, vimLineEnd(app, app.ed.currentLine)); app.vimMode = vmInsert
+  of 'x':
+    let e = min(vimLineEnd(app, app.ed.currentLine),
+                block:
+                  var p = app.ed.caret
+                  for _ in 0 ..< n: p = app.ed.nextCharOffset(p)
+                  p)
+    vimDeleteRange(app, app.ed.caret, e); vimPut(app, app.ed.caret)
+  of 's':
+    vimDeleteRange(app, app.ed.caret, min(vimLineEnd(app, app.ed.currentLine),
+                                         app.ed.nextCharOffset(app.ed.caret)))
+    app.vimMode = vmInsert
   of 'i': app.vimMode = vmInsert
   of 'I': vimFirstNonBlank(app); app.vimMode = vmInsert
-  of 'a': vimMove(app, 0, 1); app.vimMode = vmInsert
-  of 'A': vimToEol(app, append = true); app.vimMode = vmInsert
+  of 'a':
+    app.vimMode = vmInsert
+    if app.ed.caret < vimLineEnd(app, app.ed.currentLine):
+      app.ed.moveCaret(app.ed.nextCharOffset(app.ed.caret))
+  of 'A': app.vimMode = vmInsert; vimToEol(app, append = true)
   of 'o': app.ed.insertLineBelow(); app.vimMode = vmInsert
   of 'O': app.ed.insertLineAbove(); app.vimMode = vmInsert
-  of 'u': app.ed.undo()
-  of 'p': app.ed.insertText(getClipboardText())
+  of 'v': vimEnterVisual(app, vmVisual)
+  of 'V': vimEnterVisual(app, vmVisualLine)
+  of 'u':                                          # the caret to where it changed
+    for _ in 0 ..< n: app.ed.undo()
+    vimPut(app, app.ed.lastChangeStart)
+  of 'p': (for _ in 0 ..< n: vimPaste(app, before = false))
+  of 'P': (for _ in 0 ..< n: vimPaste(app, before = true))
+  of 'J': (for _ in 0 ..< n: app.ed.joinLines())
   else: discard
 
 proc vimHandle*(app: var App; e: Event): bool =
-  ## True if consumed. Insert mode consumes only Esc (typing flows to the
-  ## editor); normal mode consumes everything.
+  ## True if consumed. Insert mode takes only Esc (typing goes to the
+  ## editor); Normal and Visual take every key.
   if app.vimMode == vmInsert:
     if e.kind == KeyDownEvent and e.key == KeyEsc:
       app.vimMode = vmNormal
-      vimGoto(app, app.ed.currentLine, max(0, app.ed.currentCol - 1))
+      let p = app.ed.caret
+      if p > app.ed.lineStart(app.ed.currentLine): vimPut(app, app.ed.prevCharOffset(p))
+      else: vimPut(app, p)
       return true
     return false
   case e.kind
   of TextInputEvent:
-    var c = '\0'
     for ch in e.text:
-      if ch != '\0': c = ch; break
-    if c != '\0': vimNormalChar(app, c)
+      if ch != '\0': vimNormalChar(app, ch); break
     return true
   of KeyDownEvent:
+    if CtrlPressed in e.mods:
+      case e.key
+      of KeyR: (app.ed.redo(); vimPut(app, app.ed.lastChangeStart); return true)
+      of KeyD: (vimVertical(app, max(1, app.ed.span div 2)); return true)
+      of KeyU: (vimVertical(app, -max(1, app.ed.span div 2)); return true)
+      else: return false               # other Ctrl chords: the editor's commands
     case e.key
-    of KeyEsc: app.vimPending = ""
-    of KeyLeft: vimMove(app, 0, -1)
-    of KeyRight: vimMove(app, 0, 1)
-    of KeyUp: vimMove(app, -1, 0)
-    of KeyDown, KeyEnter: vimMove(app, 1, 0)
-    of KeyBackspace: vimMove(app, 0, -1)
-    of KeyR:
-      if CtrlPressed in e.mods: app.ed.redo()
+    of KeyEsc:
+      app.vimPending = ""; app.vimCountStr = ""
+      if app.vimMode in {vmVisual, vmVisualLine}: vimLeaveVisual(app)
+    of KeyLeft, KeyBackspace: vimHorizontal(app, -1)
+    of KeyRight: vimHorizontal(app, 1)
+    of KeyUp: vimVertical(app, -1)
+    of KeyDown, KeyEnter: vimVertical(app, 1)
     else: discard
     return true
   else: return false
@@ -3916,6 +4303,8 @@ proc toggleVim*(app: var App) =
   app.vimEnabled = not app.vimEnabled
   app.vimMode = vmNormal
   app.vimPending = ""
+  app.vimCountStr = ""
+  app.ed.deselect()
   app.msg = "vim mode " & (if app.vimEnabled: "on (NORMAL)" else: "off")
 
 proc registerBuiltins*() =

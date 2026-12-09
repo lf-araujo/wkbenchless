@@ -19,7 +19,7 @@ type
     extraPaths: seq[string]
     margins: Table[string, int]
     corpusRoots: seq[string]
-    terminalDir, zoteroDir, agendaDir: string
+    terminalDir, zoteroDir, agendaDir, agendaExclude: string
     remoteTimeout, latexDpi: int
     bufferTabs: bool
     channels: seq[string]
@@ -38,6 +38,7 @@ proc captureBaseline*() =
     remoteMethods: gRemoteMethods, extraPaths: gExtraPaths,
     margins: gReadingMargins, corpusRoots: gCorpusRoots,
     terminalDir: gTerminalDir, zoteroDir: gZoteroDir, agendaDir: gAgendaDir,
+    agendaExclude: gAgendaExclude,
     remoteTimeout: gRemoteLaunchTimeout, latexDpi: gLatexDpi,
     bufferTabs: gBufferTabs, channels: gChannels)
   for _, o in gOptions: gBase.optionRestores.add o.save()
@@ -55,6 +56,7 @@ proc restoreBaseline*() =
   gTerminalDir = gBase.terminalDir
   gZoteroDir = gBase.zoteroDir
   gAgendaDir = gBase.agendaDir
+  gAgendaExclude = gBase.agendaExclude
   gRemoteLaunchTimeout = gBase.remoteTimeout
   gLatexDpi = gBase.latexDpi
   gBufferTabs = gBase.bufferTabs
@@ -83,6 +85,7 @@ proc setStringOption*(name, value: string): bool =
   of "gTerminalDir": gTerminalDir = value
   of "gZoteroDir": gZoteroDir = value
   of "gAgendaDir": gAgendaDir = value
+  of "gAgendaExclude": gAgendaExclude = value
   else:
     if packageOption(name, okString): gOptions[name].setStr(value)
     else: result = false
