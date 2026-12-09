@@ -1,0 +1,444 @@
+## wkbdelegate -- `wkbenchless ctl delegate`: a front agent (3code on a free
+## model) hands the hard part of a task to `claude -p`, inside limits the
+## editor sets. See docs/agenda-agents.org.
+##
+##   wkbenchless ctl delegate [--model M] [--turns N] [--budget USD]
+##                            [--check CMD] [--resume ID] < brief.md
+##
+## The editor queues the run in the `delegate` bash session (visible in the
+## panel) and the client waits for it, like `ctl sh`. The job ends with
+## `wkbenchless delegate-report`, which turns Claude's JSON into a short
+## report -- the only thing the front agent reads back -- and appends a line
+## to the cost ledger (<cache>/wkbenchless/delegate/ledger.tsv).
+##
+## The limits are the editor's: a turn or dollar cap above the ceilings below
+## is lowered to them, and Claude may only read, edit, and run the `--check`
+## command.
+
+import std/[json, os, osproc, strutils, times, sequtils]
+
+const
+  DefaultModel* = "sonnet"
+  DefaultTurns* = 8
+  DefaultBudget* = 0.50          ## dollars per call
+  MaxTurns* = 30                 ## ceilings: a front agent cannot ask for more
+  MaxBudget* = 2.00
+  ReportResultLines* = 40        ## Claude's final text, shortened to this
+  BaseTools* = ["Read", "Glob", "Grep", "Edit", "Write"]
+  BriefPrompt* = "You were handed a brief by another agent. Work from it: " &
+    "read only the files it names unless that proves impossible, and say so " &
+    "if it does. Do not commit. End with a short summary of what you changed " &
+    "and whether the brief's DONE WHEN check passes."
+
+type
+  DelegateOpts* = object
+    dir*: string                 ## where Claude runs (the caller's directory)
+    model*: string
+    turns*: int
+    budget*: float
+    check*: string               ## the command Claude may run ("" = none)
+    resume*: string              ## a Claude session id to continue
+
+proc validModel(m: string): bool =
+  ## An alias (haiku / sonnet / opus) or a full model id: letters, digits,
+  ## '-', '.', '_' only.
+  m.len > 0 and m.len <= 64 and m.allCharsInSet({'a'..'z', 'A'..'Z', '0'..'9', '-', '.', '_'})
+
+proc validSession(s: string): bool =
+  s.len > 0 and s.len <= 64 and s.allCharsInSet({'a'..'f', 'A'..'F', '0'..'9', '-'})
+
+proc parseDelegateArgs*(dir: string; args: seq[string]; o: var DelegateOpts): string =
+  ## Fill `o` from the verb's arguments; "" on success, else the error. Caps
+  ## above the ceilings are lowered to them, never refused.
+  o = DelegateOpts(dir: dir, model: DefaultModel, turns: DefaultTurns,
+                   budget: DefaultBudget)
+  if dir.len == 0 or not dir.isAbsolute: return "delegate: no working directory"
+  var i = 0
+  proc value(i: var int; flag: string; v: var string): string =
+    if i + 1 >= args.len or args[i + 1].len == 0: return "delegate: " & flag & " needs a value"
+    inc i
+    v = args[i]
+    ""
+  while i < args.len:
+    let a = args[i]
+    var v = ""
+    case a
+    of "": discard
+    of "--model":
+      let e = value(i, a, v)
+      if e.len > 0: return e
+      if not validModel(v): return "delegate: bad model: " & v
+      o.model = v
+    of "--turns":
+      let e = value(i, a, v)
+      if e.len > 0: return e
+      try: o.turns = parseInt(v) except ValueError: return "delegate: --turns takes a number"
+      if o.turns < 1: return "delegate: --turns must be at least 1"
+      o.turns = min(o.turns, MaxTurns)
+    of "--budget":
+      let e = value(i, a, v)
+      if e.len > 0: return e
+      try: o.budget = parseFloat(v.strip(chars = {'$', ' '}))
+      except ValueError: return "delegate: --budget takes dollars, e.g. 0.50"
+      if o.budget <= 0: return "delegate: --budget must be above 0"
+      o.budget = min(o.budget, MaxBudget)
+    of "--check":
+      let e = value(i, a, v)
+      if e.len > 0: return e
+      if '\n' in v or ')' in v: return "delegate: --check must be one command line without ')'"
+      o.check = v.strip()
+    of "--resume":
+      let e = value(i, a, v)
+      if e.len > 0: return e
+      if not validSession(v): return "delegate: bad session id: " & v
+      o.resume = v
+    else:
+      return "delegate: unknown option " & a
+    inc i
+  ""
+
+proc allowedTools*(o: DelegateOpts): seq[string] =
+  result = @BaseTools
+  if o.check.len > 0: result.add "Bash(" & o.check & ")"
+
+proc claudeArgs*(o: DelegateOpts): seq[string] =
+  ## `claude` arguments for one delegation (the brief goes on stdin).
+  result = @["-p", "--output-format", "json",
+             "--model", o.model,
+             "--max-turns", $o.turns,
+             "--max-budget-usd", formatFloat(o.budget, ffDecimal, 2),
+             "--permission-mode", "acceptEdits",
+             "--append-system-prompt", BriefPrompt]
+  if o.resume.len > 0: result.add ["--resume", o.resume]
+  result.add "--allowedTools"            # variadic: last, so nothing follows it
+  result.add allowedTools(o)
+
+proc shq*(s: string): string =
+  "'" & s.replace("'", "'\\''") & "'"
+
+proc delegateScript*(self, claude: string; o: DelegateOpts;
+                     brief, outPath, errPath: string): string =
+  ## The bash the `delegate` session runs: Claude in `o.dir`, then the report.
+  var cmd = shq(claude)
+  for a in claudeArgs(o): cmd.add " " & shq(a)
+  # a subshell: the session's own shell keeps its directory, and survives
+  "( cd " & shq(o.dir) & " && " & cmd & " < " & shq(brief) & " > " & shq(outPath) &
+    " 2> " & shq(errPath) & "; " &
+    shq(self) & " delegate-report " & shq(outPath) & " " & shq(errPath) & " " &
+    shq(o.dir) & " " & shq(o.model) & " " & shq(formatFloat(o.budget, ffDecimal, 2)) & " )"
+
+# -- the report -------------------------------------------------------------
+
+proc shorten*(s: string; maxLines: int): string =
+  let ls = s.strip().splitLines()
+  if ls.len <= maxLines: return ls.join("\n")
+  ls[0 ..< maxLines].join("\n") & "\n... (" & $(ls.len - maxLines) & " more lines)"
+
+proc indent2(s: string): string =
+  for i, ln in s.splitLines.toSeq:
+    if i > 0: result.add "\n"
+    result.add "  " & ln
+
+type DelegateOutcome* = object
+  status*: string                ## ok | failed (<why>)
+  session*: string
+  cost*: float
+  turns*: int
+  text*: string                  ## Claude's result, or the error output
+
+proc readOutcome*(output, errText: string): DelegateOutcome =
+  ## Claude's `--output-format json` result (or its absence) -> the outcome.
+  var j: JsonNode
+  try: j = parseJson(output)
+  except CatchableError: j = nil
+  if j.isNil or j.kind != JObject:
+    let why = if output.strip().len == 0: "no output" else: "unreadable output"
+    return DelegateOutcome(status: "failed (" & why & ")",
+                           text: shorten(errText & "\n" & output, 15))
+  result.session = j{"session_id"}.getStr("")
+  result.cost = j{"total_cost_usd"}.getFloat(0.0)
+  result.turns = j{"num_turns"}.getInt(0)
+  result.text = j{"result"}.getStr("")
+  let subtype = j{"subtype"}.getStr("")
+  let denied = j{"permission_denials"}
+  if j{"is_error"}.getBool(false) or (subtype.len > 0 and subtype != "success"):
+    result.status = "failed (" & (if subtype.len > 0: subtype else: "error") & ")"
+    if result.text.len == 0: result.text = shorten(errText, 15)
+  else:
+    result.status = "ok"
+  if not denied.isNil and denied.kind == JArray and denied.len > 0:
+    var names: seq[string]
+    for d in denied: names.add d{"tool_name"}.getStr("?")
+    result.status.add "; denied: " & names.join(", ")
+
+proc formatReport*(o: DelegateOutcome; budget: float; changed: string): string =
+  result = "delegate: " & o.status & "\n"
+  if o.session.len > 0: result.add "session:  " & o.session & "\n"
+  result.add "cost:     $" & formatFloat(o.cost, ffDecimal, 2) & " of $" &
+             formatFloat(budget, ffDecimal, 2) & "   turns: " & $o.turns & "\n"
+  result.add "changed:" & (if changed.strip().len == 0: "  (nothing)\n"
+                           else: "\n" & indent2(changed.strip(chars = Newlines)) & "\n")
+  if o.text.strip().len > 0:
+    result.add "result:\n" & indent2(shorten(o.text, ReportResultLines)) & "\n"
+
+proc changedFiles(dir: string): string =
+  ## `git status --short` in the run's directory ("" outside a repository).
+  try:
+    let (o, code) = execCmdEx("git -C " & quoteShell(dir) & " status --short")
+    if code == 0: o else: ""
+  except CatchableError: ""
+
+proc ledgerPath*(): string = getCacheDir() / "wkbenchless" / "delegate" / "ledger.tsv"
+
+proc delegateReport*(args: seq[string]): int =
+  ## `wkbenchless delegate-report <out.json> <err> <dir> <model> <budget>`:
+  ## the last step of a delegation job. Prints the report; records the call.
+  if args.len < 5:
+    stderr.writeLine "usage: delegate-report <out.json> <err> <dir> <model> <budget>"
+    return 2
+  let output = try: readFile(args[0]) except CatchableError: ""
+  let errText = try: readFile(args[1]) except CatchableError: ""
+  let budget = try: parseFloat(args[4]) except ValueError: 0.0
+  let o = readOutcome(output, errText)
+  stdout.write formatReport(o, budget, changedFiles(args[2]))
+  try:
+    createDir(ledgerPath().parentDir)
+    let f = open(ledgerPath(), fmAppend)
+    f.writeLine [now().format("yyyy-MM-dd'T'HH:mm:ss"), args[2], args[3],
+                 (if o.session.len > 0: o.session else: "-"),
+                 formatFloat(o.cost, ffDecimal, 4), $o.turns,
+                 o.status.replace("\t", " ")].join("\t")
+    f.close()
+  except CatchableError: discard
+  for p in [args[0], args[1]]:           # the brief stays, for the record
+    try: removeFile(p) except CatchableError: discard
+  0
+
+proc spentUnder*(ledger, dir: string): float =
+  ## Dollars the ledger records for delegations run in `dir` or below it.
+  let d = dir.strip(leading = false, chars = {'/'})
+  for ln in ledger.splitLines():
+    let f = ln.split('\t')
+    if f.len < 5: continue
+    if f[1] == d or f[1].startsWith(d & "/"):
+      try: result += parseFloat(f[4]) except ValueError: discard
+
+# -- dispatching agenda items to the front agent (3code) ---------------------
+
+const
+  DispatchKeywords* = ["TODO", "NEXT"]   ## open items an agent may take
+  NoAgentTag* = "noagent"                 ## a heading tagged so is never dispatched
+  AgentsDir* = ".wkb-agents"              ## worktrees + log, under the repo root
+  BodyLines* = 60
+  DefaultBatchBudget* = 3.00              ## dollars for all items of one dispatch
+  MaxBatchBudget* = 20.00
+  MaxBatchItems* = 20                     ## more needs --max N
+
+proc slugify*(title: string; line: int; file: string): string =
+  ## A branch- and path-safe name for an item: its title, lowercased, plus a
+  ## short hash of its place so two items with one title do not collide.
+  var last = '-'
+  for c in title.toLowerAscii:
+    if result.len >= 40: break
+    if c in {'a'..'z', '0'..'9'}:
+      result.add c; last = c
+    elif last != '-':
+      result.add '-'; last = '-'
+  result = result.strip(chars = {'-'})
+  if result.len == 0: result = "item"
+  var h = 5381'u32
+  for c in file & ":" & $line: h = h * 33 + uint32(ord(c))
+  result.add "-" & toHex(h and 0xffff'u32, 4).toLowerAscii
+
+proc isHeading(ln: string): bool =
+  ## An org (`* `) or Markdown (`# `) heading.
+  if ln.len == 0 or ln[0] notin {'*', '#'}: return false
+  var i = 0
+  while i < ln.len and ln[i] == ln[0]: inc i
+  i < ln.len and ln[i] == ' '
+
+proc headingBody*(text: string; line: int; maxLines = BodyLines): string =
+  ## The text under the heading at 1-based `line`, up to the next heading.
+  let ls = text.splitLines()
+  var i = line                           # the line after the heading (0-based)
+  var n = 0
+  while i < ls.len and not isHeading(ls[i]) and n < maxLines:
+    result.add ls[i] & "\n"
+    inc i; inc n
+  if i < ls.len and not isHeading(ls[i]) and n >= maxLines:
+    result.add "... (body shortened)\n"
+  result = result.strip(leading = false)
+
+proc bodyProperty*(body, name: string): string =
+  ## `:NAME: value` from the heading's property drawer ("" if absent).
+  let key = ":" & name.toUpperAscii & ":"
+  for ln in body.splitLines():
+    let s = ln.strip()
+    if s.toUpperAscii.startsWith(key): return s[key.len .. ^1].strip()
+
+type DispatchItem* = object
+  file*: string
+  line*: int
+  headline*: string                     ## the heading line as written
+  title*: string
+  body*: string
+  root*, worktree*, branch*: string
+  check*: string
+  budget*: float                        ## the item's delegation dollars
+
+proc dispatchPacket*(it: DispatchItem): string =
+  ## What 3code is given: everything it needs, so it starts on the task.
+  let budget = formatFloat(it.budget, ffDecimal, 2)
+  var delegate = "wkbenchless ctl delegate"
+  if it.check.len > 0: delegate.add " --check " & shq(it.check)
+  delegate.add " < brief.md"
+  result = "AGENDA ITEM -- first `cat` the skill task-agenda-item.md and follow it.\n\n" &
+    "item:     " & it.headline.strip() & "\n" &
+    "file:     " & it.file & ":" & $it.line & "\n" &
+    "repo:     " & it.root & "\n" &
+    "worktree: " & it.worktree & "   (you are here; work only here)\n" &
+    "branch:   " & it.branch & "\n" &
+    "check:    " & (if it.check.len > 0: it.check
+                    else: "(none given: use the project's test or build if it is obvious, else say so)") & "\n" &
+    "delegate: " & delegate & "   (Claude; at most $" & budget &
+    " for this item, the editor enforces it)\n"
+  if it.body.len > 0:
+    result.add "body:\n"
+    for ln in it.body.splitLines(): result.add "  " & ln & "\n"
+
+proc stripAnsi*(s: string): string =
+  ## Terminal styling and carriage-return redraws out of a captured run.
+  var i = 0
+  var line = ""
+  while i < s.len:
+    let c = s[i]
+    if c == '\e':
+      inc i
+      if i < s.len and s[i] == '[':      # CSI: up to its final byte
+        inc i
+        while i < s.len and s[i] notin {'@'..'~'}: inc i
+        inc i
+      elif i < s.len and s[i] == ']':    # OSC: up to BEL or ESC
+        while i < s.len and s[i] != '\a' and s[i] != '\e': inc i
+        inc i
+      else: inc i
+      continue
+    if c == '\r':
+      if not (i + 1 < s.len and s[i + 1] == '\n'):
+        line.setLen(0)                   # a redraw: the line starts over
+      inc i; continue
+    if c == '\n':
+      result.add line & "\n"; line.setLen(0)
+    elif ord(c) >= 32 or c == '\t': line.add c
+    inc i
+  result.add line
+
+type AgentStatus* = object
+  status*, summary*, delegated*: string
+
+proc keyStart(raw: string): string =
+  ## The line from its first letter: drops indentation, markdown and 3code's
+  ## bullets / spinners (any non-letter bytes) in front of a key.
+  var i = 0
+  while i < raw.len and raw[i] notin {'a'..'z', 'A'..'Z'}: inc i
+  raw[i .. ^1].strip(chars = {' ', '\t', '*', '`'})
+
+proc continuation(raw: string): bool =
+  ## A wrapped line of the previous value: indented plain text, not a key.
+  if raw.len < 2 or raw[0] notin {' ', '\t'}: return false
+  let t = raw.strip()
+  if t.len == 0 or t[0] notin {'!'..'~'}: return false    # spinners are not ASCII
+  let up = t.toUpperAscii
+  not (up.startsWith("STATUS:") or up.startsWith("SUMMARY:") or up.startsWith("DELEGATED:"))
+
+proc parseAgentStatus*(output: string): AgentStatus =
+  ## The front agent's closing lines; no STATUS line means it did not finish.
+  ## 3code streams its answer and redraws it, so a key can appear several
+  ## times as it grows, and wraps long values onto indented lines: the last
+  ## occurrence wins, with its continuation lines.
+  result = AgentStatus(status: "blocked", summary: "", delegated: "none")
+  var seen = false
+  let ls = stripAnsi(output).splitLines()
+  for i, raw in ls:
+    let ln = keyStart(raw)
+    let up = ln.toUpperAscii
+    if up.startsWith("STATUS:"):
+      let v = ln[7 .. ^1].strip().toLowerAscii
+      for s in ["done", "review", "blocked"]:
+        if v.startsWith(s): result.status = s; seen = true
+    elif up.startsWith("SUMMARY:"):
+      var v = ln[8 .. ^1].strip()
+      var j = i + 1
+      while j < ls.len and continuation(ls[j]):
+        v.add " " & ls[j].strip()
+        inc j
+      result.summary = v.strip(chars = {' ', '`', '*'})
+    elif up.startsWith("DELEGATED:"):
+      result.delegated = ln[10 .. ^1].strip(chars = {' ', '`', '*'})
+  if not seen:
+    result.status = "blocked"
+    if result.summary.len == 0: result.summary = "the agent ended without a STATUS line"
+
+proc logEntry*(st: AgentStatus; title, file: string; line: int;
+               worktree, branch, logPath, changed, stamp: string): string =
+  ## One org entry for <repo>/.wkb-agents/log.org.
+  result = "* " & st.status.toUpperAscii & " " & title & "\n" &
+    ":PROPERTIES:\n" &
+    ":ITEM: [[file:" & file & "::" & $line & "]]\n" &
+    ":WORKTREE: " & worktree & "\n" &
+    ":BRANCH: " & branch & "\n" &
+    ":DELEGATED: " & st.delegated & "\n" &
+    ":RUN_LOG: [[file:" & logPath & "]]\n" &
+    ":END:\n" &
+    "[" & stamp & "] " & (if st.summary.len > 0: st.summary else: "(no summary)") & "\n"
+  if changed.strip().len > 0:
+    result.add "#+begin_example\n" & changed.strip(chars = Newlines) & "\n#+end_example\n"
+
+proc dispatchScript*(self, threecode, model: string; it: DispatchItem;
+                     packetPath, runLog, logOrg: string): string =
+  ## The bash for one item, in its repo's agent session: make the worktree
+  ## (once), run 3code in it, then record the outcome. A subshell, so a
+  ## failure cannot end the session's own shell.
+  # -x: free models are rarely on 3code's known-good list. --no-sandbox: its
+  # sandbox walls off $HOME, `wkbenchless ctl delegate` included; the
+  # worktree is the isolation here.
+  let m = " -x --no-sandbox" & (if model.len > 0: " -m " & shq(model) else: "")
+  let vcs = "git"
+  "( cd " & shq(it.root) & " || exit 1\n" &
+  "  ex=$(" & vcs & " rev-parse --git-path info/exclude); mkdir -p \"$(dirname \"$ex\")\"\n" &
+  "  grep -qxF '/" & AgentsDir & "/' \"$ex\" 2>/dev/null || echo '/" & AgentsDir & "/' >> \"$ex\"\n" &
+  "  if [ ! -d " & shq(it.worktree) & " ]; then\n" &
+  "    " & vcs & " worktree add -q -b " & shq(it.branch) & " " & shq(it.worktree) & " HEAD 2>/dev/null ||\n" &
+  "    " & vcs & " worktree add -q " & shq(it.worktree) & " " & shq(it.branch) & " ||\n" &
+  "    { echo 'dispatch: cannot create the worktree'; exit 1; }\n" &
+  "  fi\n" &
+  "  cd " & shq(it.worktree) & " || exit 1\n" &
+  "  echo " & shq("dispatch: 3code on " & it.title) & "\n" &
+  "  " & shq(threecode) & m & " \"$(cat " & shq(packetPath) & ")\" < /dev/null > " & shq(runLog) & " 2>&1\n" &
+  "  " & shq(self) & " dispatch-report " & shq(runLog) & " " & shq(logOrg) & " " &
+    shq(it.file) & " " & shq($it.line) & " " & shq(it.title) & " " &
+    shq(it.worktree) & " " & shq(it.branch) & "\n)"
+
+proc dispatchReport*(args: seq[string]): int =
+  ## `wkbenchless dispatch-report <run.log> <log.org> <file> <line> <title>
+  ## <worktree> <branch>`: the last step of a dispatch job. Cleans the run log,
+  ## appends the outcome to the repo's agent log, prints it.
+  if args.len < 7:
+    stderr.writeLine "usage: dispatch-report <run.log> <log.org> <file> <line> <title> <worktree> <branch>"
+    return 2
+  let raw = try: readFile(args[0]) except CatchableError: ""
+  let clean = stripAnsi(raw)
+  try: writeFile(args[0], clean) except CatchableError: discard
+  let st = parseAgentStatus(clean)
+  let line = try: parseInt(args[3]) except ValueError: 0
+  let entry = logEntry(st, args[4], args[2], line, args[5], args[6], args[0],
+                       changedFiles(args[5]), now().format("yyyy-MM-dd ddd HH:mm"))
+  try:
+    let f = open(args[1], fmAppend)
+    f.write entry
+    f.close()
+  except CatchableError: discard
+  stdout.write "dispatch: " & st.status & " -- " & args[4] & "\n" &
+    "  " & st.summary & "\n" &
+    "  worktree " & args[5] & " (branch " & args[6] & "), log " & args[1] & "\n"
+  0

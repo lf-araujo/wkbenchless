@@ -241,18 +241,72 @@ Done when: one key on an agenda item ends, unattended, with a log drawer,
 - the agenda shows each item's state (queued / running / review /
   blocked) and the total cost.
 
-* To check in phase 1
+* Phase 1: what was built (2026-12-09)
 
-- whether 3code's sandbox lets =wkbenchless ctl= reach the editor's
-  control socket (=WKB_CTL_PORT=); if not, =delegate= needs a sandbox
-  exception or 3code's =--no-sandbox= inside the worktree;
-- the exact fields of =claude -p --output-format json= used for the report
-  (result text, session id, cost, turns, error flag);
-- which =--allowedTools= set lets Claude edit and run the check without a
-  permission prompt in =-p= mode;
-- whether free models follow the skill's procedure and end with the
-  status lines reliably; if one does not, the skill gets shorter, not
-  longer.
+Phase 1 took in part of phases 2 and 3 on request ("delegate all"):
+
+| piece                                    | where                                  |
+|------------------------------------------+----------------------------------------|
+| =ctl delegate= (limits, report, ledger)  | =src/wkbdispatch.nim=, =src/wkbdelegate.nim= |
+| =ctl agenda-dispatch <file> <line>=      | =src/wkbdispatch.nim=                  |
+| =ctl agenda-dispatch-all [dir]=          | =src/wkbdispatch.nim=                  |
+| M-x =agenda-dispatch= (heading at point) | =src/wkbdispatch.nim=                  |
+| M-x =agenda-dispatch-all= (dry run, then again to queue) | =src/wkbdispatch.nim=  |
+| =wkbenchless delegate-report= / =dispatch-report= (job tails) | =src/wkbdelegate.nim= |
+| the 3code skill                          | =docs/3code/task-agenda-item.md=, copied to =~/.config/3code/skills/= |
+| tests                                    | =src/test_delegate.nim=                |
+
+- *Limits.* =delegate= lowers =--turns= / =--budget= to 30 turns / $2.00 a
+  call. From inside a dispatched worktree it also caps the call at what is
+  left of the item's budget (default $0.50, =:BUDGET:=) and of the batch's
+  (default $3.00, =--batch-budget=), summed from the ledger
+  =<cache>/wkbenchless/delegate/ledger.tsv=. Parallel repositories can
+  overshoot the batch by at most one call each (the ledger is written when
+  a call ends).
+- *dispatch-all* takes every =TODO= / =NEXT= under the folder (default: the
+  repository, else =gAgendaDir=), skips =:noagent:=, =:AGENT: none=, items
+  outside a git repository and the agents' own worktrees, and refuses more
+  than 20 items without =--max N=. =--tag T= narrows it; =--dry-run= lists.
+- *Write-back is to a log for now*: =<repo>/.wkb-agents/log.org= gets one
+  entry per run (status, summary, worktree, branch, Claude session, changed
+  files, the cleaned run log). Moving the heading to =REVIEW= and the log
+  drawer under the heading stay in phase 2: they edit org files that may be
+  open with unsaved changes.
+
+* Phase 1 findings
+
+- *3code's sandbox blocks the plumbing.* With it on, bash cannot exec
+  anything under =$HOME= (=wkbenchless= included: errno 13). The dispatcher
+  runs 3code with =--no-sandbox=; the worktree is the isolation.
+- *3code needs =-x=* for models outside its known-good list (the free
+  NVIDIA one is), and a model id that matches the config exactly: =-m
+  nvidia/nemotron-3-...= with a config listing =nemotron3-...= starts the
+  provider wizard, which, without a terminal, aborts (exit 3). Fixed in the
+  user's config: =models = "nvidia/nemotron-3-ultra-550b-a55b"=.
+- *3code exits 0 even when the model call fails* (a 404 printed, exit 0),
+  so the dispatcher trusts only the =STATUS:= line; none means =blocked=.
+- *3code's output is a terminal stream* even into a file: styling, a
+  spinner, and the answer redrawn as it streams and wrapped at the terminal
+  width. =dispatch-report= strips the styling, takes the last occurrence of
+  each key and joins the wrapped lines.
+- *=claude -p --output-format json=* gives =result=, =session_id=,
+  =total_cost_usd=, =num_turns=, =is_error=, =subtype= (=success=,
+  =error_max_turns=, ...) and =permission_denials=; each call pays for
+  Claude Code's ~16k-token system prompt (about $0.003 cached, Haiku).
+- *=--permission-mode acceptEdits= with =--allowedTools Read Glob Grep Edit
+  Write Bash(<check>)=* lets Claude edit and run exactly the check, with no
+  prompt. A test delegation (Haiku, 6 turns) edited two files and passed
+  its check for $0.005.
+- *Claude refuses to edit under any =.claude/= folder* (it treats them as
+  sensitive): a repository inside one cannot be dispatched to Claude. The
+  report shows it as =denied: Edit=.
+- *End to end without the editor* (a scratch repository, the real 3code on
+  the free model): the worktree was made on its branch, 3code made the
+  change itself and passed the check, and the log entry read =DONE= with
+  the full summary; the repository's own files were untouched.
+
+Still to try with the editor running this build: the socket hop
+(=ctl delegate= from inside a 3code run) and a real =agenda-dispatch-all=.
 
 * Decisions taken (change here if wrong)
 

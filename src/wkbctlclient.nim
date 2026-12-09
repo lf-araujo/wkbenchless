@@ -105,6 +105,10 @@ proc buildRequest(args: seq[string]; req: var string): string =
     req = "sh" & (if args.len > 1: "\t" & args[1] else: "") & "\n" & stdin.readAll()
   of "nim-run":                         # Nim from stdin: scratch.nim -> nim r
     req = "nim-run\n" & stdin.readAll()
+  of "delegate":                        # a brief from stdin -> claude -p, run where we are
+    req = (@["delegate", getCurrentDir()] & args[1 .. ^1]).join("\t") & "\n" & stdin.readAll()
+  of "agenda-dispatch", "agenda-dispatch-all":   # relative paths are ours
+    req = (@[args[0], getCurrentDir()] & args[1 .. ^1]).join("\t")
   of "bib":
     if args.len < 2: return "ctl bib <query>"
     req = "bib\t" & args[1 .. ^1].join(" ")
@@ -274,7 +278,7 @@ proc ctlClient*(args: seq[string]): int =
     if rerr.len > 0:
       stderr.writeLine rerr
       return 1
-    if not async and args[0] in ["run-block", "run-all", "run-stale", "eval", "sh",
+    if not async and args[0] in ["run-block", "run-all", "run-stale", "eval", "sh", "delegate",
                                  "nim-run", "check", "check-project", "build"]:
       ids = queuedIds(resp)
   if ids.len > 0:
@@ -285,7 +289,7 @@ proc ctlClient*(args: seq[string]): int =
       return 1
     resp = ""
     case args[0]
-    of "eval", "sh", "nim-run", "check", "check-project", "build":
+    of "eval", "sh", "nim-run", "check", "check-project", "build", "delegate":
       for r in res: resp.add r.output
     of "run-block":
       for r in res:

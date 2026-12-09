@@ -65,6 +65,20 @@ incremental recompile); without it they fall back to `scratch.nim` + `nim r`
 from the project root. Prefer these over raw shell-outs — the user sees the
 run live in the panel.
 
+## Hand the hard part to Claude (paid) — `delegate`
+Your tokens are free, Claude's are not: explore and do the easy parts
+yourself, then give Claude a brief, not the repository. Never run `claude`
+directly.
+```sh
+wkbenchless ctl delegate [--model M] [--turns N] [--budget USD] \
+                         [--check CMD] [--resume ID] < brief.md
+```
+The brief: `GOAL:`, `FILES: path:from-to, ...`, `FOUND:`, `CONSTRAINTS:`,
+`DONE WHEN:` (see the skill `task-agenda-item.md`). The editor caps turns and
+dollars, lets Claude read, edit and run only `--check`, and answers with a
+short report (status, session id, cost, changed files, result). An agenda
+item you were dispatched (an `AGENDA ITEM` packet) follows that skill.
+
 ## Edit the buffer
 - `echo TEXT | wkbenchless ctl set-buffer` — replace the whole buffer.
 - `echo TEXT | wkbenchless ctl insert <line>` — insert before 1-based `<line>`.

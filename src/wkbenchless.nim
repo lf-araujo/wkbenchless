@@ -20,6 +20,8 @@ import wkbdesktop
 import wkbheaderbar      # the header bar: layout and hit-testing
 import wkbmenubar        # the menus in the system's (global) menu bar
 import wkbagenda         # the project's open TODOs, in place of the scratch
+import wkbdelegate       # `ctl delegate` -> claude -p: limits, report, ledger
+import wkbdispatch       # agenda items -> 3code, one worktree each
 import wkbpty
 import wkbctrl
 import wkbctlclient       # `wkbenchless ctl <verb>`: the control client
@@ -883,6 +885,10 @@ proc main() =
       quit(buildWarmnim())
     if params.len > 0 and params[0] == "install-desktop":   # icon + launcher (Linux)
       quit(installDesktop())
+    if params.len > 0 and params[0] == "delegate-report":   # last step of `ctl delegate`
+      quit(delegateReport(params[1 .. ^1]))
+    if params.len > 0 and params[0] == "dispatch-report":   # last step of an agenda dispatch
+      quit(dispatchReport(params[1 .. ^1]))
     if asCtl:
       when defined(windows):
         # A GUI-subsystem exe has no console; attach the parent terminal's so
@@ -980,6 +986,11 @@ proc main() =
   configure(app)            # user config (wkbconfig.nim) -- full-typed, no ABI
   app.ed.imageDefaultWidth = gInlineImageWidth   # config may set gInlineImageWidth
   registerAgentTools(app)   # core agent verbs (before packages, so one can override)
+  registerDispatch(app)     # delegate / agenda-dispatch(-all): agenda items to agents
+  defcommand("agenda-dispatch", "Agenda: send the TODO heading at the cursor to 3code (own worktree)",
+             dispatchAtCursor)
+  defcommand("agenda-dispatch-all", "Agenda: send every open TODO of this repository to 3code (dry run first)",
+             dispatchAllCmd)
   registerPackageCommands(app)   # package-install / -remove / -upgrade / -list ...
   loadExtensions(app)       # packages + loose extensions, each with proc extend*(app)
   # config.nim is loaded right after the first frame, not here: the window
