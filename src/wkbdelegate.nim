@@ -114,15 +114,98 @@ proc claudeArgs*(o: DelegateOpts): seq[string] =
 proc shq*(s: string): string =
   "'" & s.replace("'", "'\\''") & "'"
 
+# -- the sandbox ----------------------------------------------------------------
+# Agents (3code, and Claude for a delegation) run inside `3code sandbox
+# restrict` (Landlock, through sandwall): they may write only to their
+# folder (the worktree), its git dir, /tmp and their own state, and read
+# only the system, the repository, the toolchains and what the project's
+# .sandbox adds -- not the rest of the home folder, whose keys a free
+# model's provider should never see. The network stays open: the models
+# and `wkbenchless ctl delegate` need it.
+
+const
+  SandboxWritable* = ["/tmp", "/var/tmp"]
+  SandboxReadOnly* = ["~/.choosenim", "~/.nimble", "~/.gitconfig", "~/.config/git",
+                      "~/.cache/wkbenchless"]
+  PolicyFile* = ".sandbox"          ## the project's additions, 3code's words
+  WorktreeMirrorDirs* = ["deps", "nimbledeps", "node_modules"]
+    ## untracked dependency folders: a worktree gets one link per entry
+    ## (its own folder, so build caches inside stay in the worktree)
+  WorktreeCopyFiles* = ["nim.cfg"]  ## untracked build settings, copied
+
+type SandboxPaths* = object
+  rw*, ro*: seq[string]
+
+proc repoPolicy*(root, workdir: string): SandboxPaths =
+  ## The project's .sandbox (at the repository root), in 3code's words:
+  ## `allow PATH` writable, `readonly PATH` read-only; ~ is the home folder,
+  ## ./ the agent's folder. Hosts (a bare word) and `deny` are 3code's own.
+  let p = root / PolicyFile
+  if not fileExists(p): return
+  for raw in readFile(p).splitLines:
+    let line = raw.strip()
+    if line.len == 0 or line.startsWith("#"): continue
+    let parts = line.splitWhitespace(maxsplit = 1)
+    if parts.len < 2: continue
+    var path = parts[1].strip()
+    if path.startsWith("~"): path = expandTilde(path)
+    elif path == "." or path.startsWith("./"): path = workdir / path.substr(min(2, path.len))
+    elif not path.startsWith("/"): continue
+    case parts[0]
+    of "allow": result.rw.add path.strip(leading = false, chars = {'/'})
+    of "readonly": result.ro.add path.strip(leading = false, chars = {'/'})
+    else: discard
+
+proc realPath(p: string): string =
+  try: expandFilename(p) except OSError: p
+
+proc agentSandbox*(threecode, root, workdir: string; tools: seq[string];
+                   ownRw, ownRo: seq[string]): string =
+  ## The `3code sandbox restrict ... --` prefix for an agent in `workdir`
+  ## (a worktree of `root`). `tools`: the programs it runs (read-only, by
+  ## their real paths); `ownRw` / `ownRo`: the agent's own state. The
+  ## worktree's git dir is the shell's $gd (set by the script).
+  let pol = repoPolicy(root, workdir)
+  var rw = @[workdir] & @SandboxWritable & ownRw & pol.rw
+  var ro = @[root] & ownRo & pol.ro
+  for t in tools: ro.add realPath(t)
+  for p in SandboxReadOnly: ro.add expandTilde(p)
+  result = shq(threecode) & " sandbox restrict"
+  for p in rw: result.add " " & shq(p)
+  result.add " \"$gd\" --ro"
+  for p in ro: result.add " " & shq(p)
+  result.add " --"
+
+proc gitDirLine*(dir: string): string =
+  ## Sets $gd to `dir`'s git dir (a worktree's lives under the main repo),
+  ## for the sandbox's writable list; a path that exists nowhere otherwise.
+  "gd=$(git -C " & shq(dir) & " rev-parse --absolute-git-dir 2>/dev/null) || gd=/nonexistent"
+
+proc mirrorScript*(root, worktree: string): string =
+  ## Bash that gives a new worktree what an untracked build needs: one link
+  ## per entry of each untracked dependency folder, the untracked build
+  ## settings copied. Idempotent: what the worktree has is left alone.
+  for d in WorktreeMirrorDirs:
+    result.add "  if [ -d " & shq(root / d) & " ] && [ ! -e " & shq(worktree / d) & " ] &&" &
+      " ! git -C " & shq(root) & " ls-files --error-unmatch " & shq(d) & " >/dev/null 2>&1; then\n" &
+      "    mkdir " & shq(worktree / d) & " && for e in " & shq(root / d) & "/*; do ln -s \"$e\" " &
+      shq(worktree / d) & "/; done\n  fi\n"
+  for f in WorktreeCopyFiles:
+    result.add "  if [ -f " & shq(root / f) & " ] && [ ! -e " & shq(worktree / f) & " ] &&" &
+      " ! git -C " & shq(root) & " ls-files --error-unmatch " & shq(f) & " >/dev/null 2>&1; then\n" &
+      "    cp " & shq(root / f) & " " & shq(worktree / f) & "\n  fi\n"
+
 proc delegateScript*(self, claude: string; o: DelegateOpts;
-                     brief, outPath, errPath: string): string =
-  ## The bash the `delegate` session runs: Claude in `o.dir`, then the report.
-  var cmd = shq(claude)
+                     brief, outPath, errPath: string; sandbox = ""): string =
+  ## The bash the `delegate` session runs: Claude in `o.dir` (inside
+  ## `sandbox`, an `agentSandbox` prefix), then the report.
+  var cmd = (if sandbox.len > 0: sandbox & " " else: "") & shq(claude)
   for a in claudeArgs(o): cmd.add " " & shq(a)
   # A subshell: the session's own shell keeps its directory and environment,
   # and survives. Without an API key or token in the environment, Claude Code
   # uses the claude.ai login -- the subscription -- never per-token billing.
-  "( unset " & ClaudeBillingEnv.join(" ") & "; cd " & shq(o.dir) & " && " & cmd &
+  "( unset " & ClaudeBillingEnv.join(" ") & "; cd " & shq(o.dir) & " && " &
+    (if sandbox.len > 0: gitDirLine(o.dir) & "; " else: "") & cmd &
     " < " & shq(brief) & " > " & shq(outPath) &
     " 2> " & shq(errPath) & "; " &
     shq(self) & " delegate-report " & shq(outPath) & " " & shq(errPath) & " " &
@@ -397,13 +480,14 @@ proc logEntry*(st: AgentStatus; title, file: string; line: int;
     result.add "#+begin_example\n" & changed.strip(chars = Newlines) & "\n#+end_example\n"
 
 proc dispatchScript*(self, threecode, model: string; it: DispatchItem;
-                     packetPath, runLog, logOrg: string): string =
+                     packetPath, runLog, logOrg: string; sandbox = ""): string =
   ## The bash for one item, in its repo's agent session: make the worktree
-  ## (once), run 3code in it, then record the outcome. A subshell, so a
-  ## failure cannot end the session's own shell.
+  ## (once) with what an untracked build needs, run 3code in it (inside
+  ## `sandbox`, an `agentSandbox` prefix), then record the outcome. A
+  ## subshell, so a failure cannot end the session's own shell.
   # -x: free models are rarely on 3code's known-good list. --no-sandbox: its
-  # sandbox walls off $HOME, `wkbenchless ctl delegate` included; the
-  # worktree is the isolation here.
+  # own per-command sandbox walls off $HOME, toolchain and `wkbenchless ctl
+  # delegate` included; `sandbox` confines the whole run instead.
   let m = " -x --no-sandbox" & (if model.len > 0: " -m " & shq(model) else: "")
   let vcs = "git"
   "( cd " & shq(it.root) & " || exit 1\n" &
@@ -414,9 +498,12 @@ proc dispatchScript*(self, threecode, model: string; it: DispatchItem;
   "    " & vcs & " worktree add -q " & shq(it.worktree) & " " & shq(it.branch) & " ||\n" &
   "    { echo 'dispatch: cannot create the worktree'; exit 1; }\n" &
   "  fi\n" &
+  mirrorScript(it.root, it.worktree) &
   "  cd " & shq(it.worktree) & " || exit 1\n" &
+  (if sandbox.len > 0: "  " & gitDirLine(it.worktree) & "\n" else: "") &
   "  echo " & shq("dispatch: 3code on " & it.title) & "\n" &
-  "  " & shq(threecode) & m & " \"$(cat " & shq(packetPath) & ")\" < /dev/null > " & shq(runLog) & " 2>&1\n" &
+  "  " & (if sandbox.len > 0: sandbox & " " else: "") & shq(threecode) & m &
+    " \"$(cat " & shq(packetPath) & ")\" < /dev/null > " & shq(runLog) & " 2>&1\n" &
   "  " & shq(self) & " dispatch-report " & shq(runLog) & " " & shq(logOrg) & " " &
     shq(it.file) & " " & shq($it.line) & " " & shq(it.title) & " " &
     shq(it.worktree) & " " & shq(it.branch) & "\n)"

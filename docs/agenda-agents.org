@@ -256,6 +256,23 @@ Phase 1 took in part of phases 2 and 3 on request ("delegate all"):
 | the 3code skill                          | =docs/3code/task-agenda-item.md=, copied to =~/.config/3code/skills/= |
 | tests                                    | =src/test_delegate.nim=                |
 
+- *Sandbox* (decided 2026-12-11). 3code and Claude run inside =3code sandbox
+  restrict= (Landlock, through sandwall): they may write only to the
+  worktree, its git dir, =/tmp= and their own state (=~/.local/share/3code=,
+  =~/.claude=), and read only the system, the repository, the toolchains
+  (=~/.nimble=, =~/.choosenim=), git's config, wkbenchless's control files,
+  and what the repository's =.sandbox= adds (3code's words: =readonly PATH=,
+  =allow PATH=). The rest of the home folder is out of reach, keys included:
+  whatever 3code reads goes to its model's provider. The network stays open
+  (the models; =ctl delegate= is a local connection). 3code's own
+  per-command sandbox stays off (=--no-sandbox=): it walls off the toolchain;
+  the outer one confines the whole run. Without 3code there is no
+  delegation. A first run of 2026-12-11 built in the main checkout, which
+  its instructions forbade; under the sandbox that write fails.
+- *Worktrees build.* A new worktree gets a real =deps/= (also =nimbledeps/=,
+  =node_modules/=) holding one link per entry of the main checkout's, when
+  that folder is untracked, so a build cache inside it stays in the
+  worktree; an untracked =nim.cfg= is copied (=mirrorScript=).
 - *Limits* (decided 2026-12-11): none by default. =delegate= clears the API
   key variables, so Claude always runs on the subscription, where a turn or
   dollar cap only cuts work short (an 8-turn cap stopped a delegation that

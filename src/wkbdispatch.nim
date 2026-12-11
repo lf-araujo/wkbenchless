@@ -49,6 +49,22 @@ proc threecodeExe(): string = findTool("3code", ["~/.local/bin/3code", "~/.nimbl
 
 proc stateDir(): string = getCacheDir() / "wkbenchless" / "delegate"
 
+proc repoRoot(dir: string): string =
+  ## The main checkout `dir` belongs to (a worktree's is its main repo).
+  let (o, code) = execCmdEx("git -C " & quoteShell(dir) &
+                            " rev-parse --path-format=absolute --git-common-dir")
+  if code == 0 and o.strip().len > 0: o.strip().parentDir else: dir
+
+proc threecodeSandbox(threecode, root, dir: string): string =
+  ## 3code's run: its config read, its sessions written.
+  agentSandbox(threecode, root, dir, @[threecode, getAppFilename()],
+               @[expandTilde("~/.local/share/3code")], @[expandTilde("~/.config/3code")])
+
+proc claudeSandbox(threecode, claude, root, dir: string): string =
+  ## A delegation: Claude's login and sessions in ~/.claude.
+  agentSandbox(threecode, root, dir, @[claude, getAppFilename()],
+               @[expandTilde("~/.claude")], @[])
+
 proc readLedger(): string =
   try: readFile(ledgerPath()) except CatchableError: ""
 
@@ -96,8 +112,14 @@ proc vDelegate(app: var App; args: seq[string]; body: string): string =
              "-" & $app.jobs.len
   try: writeFile(stem & ".brief.md", body)
   except CatchableError: return "delegate: cannot write the brief"
+  # Claude writes only where it runs (and its own ~/.claude): the sandbox
+  # is 3code's tool; without it, no delegation
+  let threecode = threecodeExe()
+  if threecode.len == 0:
+    return "delegate: cannot sandbox Claude: 3code (its `sandbox` tool) is not installed"
   let script = delegateScript(getAppFilename(), claude, o, stem & ".brief.md",
-                              stem & ".json", stem & ".err")
+                              stem & ".json", stem & ".err",
+                              claudeSandbox(threecode, claude, repoRoot(o.dir), o.dir))
   let id = submitEval(app, "bash", "delegate", script)
   if id == 0: return "(no bash session could start)"
   "queued: job " & $id
@@ -207,7 +229,8 @@ proc queueItem(app: var App; it: DispatchItem; batch, model: string): string =
   let agents = it.root / AgentsDir
   let script = dispatchScript(getAppFilename(), threecode, model, it,
                               pdir / slug & ".packet", agents / slug & ".log",
-                              agents / "log.org")
+                              agents / "log.org",
+                              threecodeSandbox(threecode, it.root, it.worktree))
   let id = submitEval(app, "bash", "agent-" & it.root.extractFilename, script)
   if id == 0: return "  skip  " & it.title & "  (no bash session could start)"
   gRuns.add DispatchRun(worktree: it.worktree, batch: batch, itemBudget: it.budget, job: id)

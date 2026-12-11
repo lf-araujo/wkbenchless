@@ -3,7 +3,7 @@
 ##   nim c -r --hints:off src/test_delegate.nim
 
 import wkbdelegate
-import std/strutils
+import std/[os, strutils]
 
 block options:
   var o: DelegateOpts
@@ -125,3 +125,26 @@ block agentStatus:
   doAssert "#+begin_example\n M a.nim\n#+end_example\n" in e
 
 echo "delegate ok"
+
+block sandbox:
+  let tmp = getTempDir() / "wkb-test-sandbox-" & $getCurrentProcessId()
+  createDir(tmp)
+  writeFile(tmp / ".sandbox", "# extra paths\nreadonly ~/lib/pkgs\nallow ./out\nallow api.example.com\n" &
+                              "readonly /opt/tools/\ndeny /etc\n")
+  let pol = repoPolicy(tmp, "/w/t")
+  doAssert pol.ro == @[expandTilde("~/lib/pkgs"), "/opt/tools"]
+  doAssert pol.rw == @["/w/t/out"]                          # hosts and deny are 3code's
+  doAssert repoPolicy(tmp / "none", "/w").rw.len == 0
+  let sb = agentSandbox("/bin/3code", tmp, "/w/t", @["/bin/sh"], @["/home/x/.claude"], @[])
+  doAssert sb.startsWith("'/bin/3code' sandbox restrict '/w/t' '/tmp' '/var/tmp' '/home/x/.claude' '/w/t/out' \"$gd\" --ro '" & tmp & "'")
+  doAssert sb.endsWith(" --") and "'/opt/tools'" in sb and "'" & expandTilde("~/.nimble") & "'" in sb
+  let ms = mirrorScript("/r", "/r/.wkb-agents/x")
+  doAssert "for e in '/r/deps'/*; do ln -s \"$e\" '/r/.wkb-agents/x/deps'/; done" in ms
+  doAssert "cp '/r/nim.cfg' '/r/.wkb-agents/x/nim.cfg'" in ms
+  doAssert "ls-files --error-unmatch 'deps'" in ms                # tracked folders are left alone
+  var o: DelegateOpts
+  doAssert parseDelegateArgs("/r", @[], o) == ""
+  let ds = delegateScript("/bin/wkb", "/bin/claude", o, "/c/b.md", "/c/o.json", "/c/e.err", sb)
+  doAssert "cd '/r' && gd=$(git -C '/r' rev-parse --absolute-git-dir 2>/dev/null) || gd=/nonexistent; '/bin/3code' sandbox restrict" in ds
+  doAssert " -- '/bin/claude' '-p'" in ds
+  removeDir(tmp)
