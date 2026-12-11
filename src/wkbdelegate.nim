@@ -11,18 +11,17 @@
 ## report -- the only thing the front agent reads back -- and appends a line
 ## to the cost ledger (<cache>/wkbenchless/delegate/ledger.tsv).
 ##
-## The limits are the editor's: a turn or dollar cap above the ceilings below
-## is lowered to them, and Claude may only read, edit, and run the `--check`
-## command.
+## No turn or dollar cap unless one is asked for (`--turns`, `--budget`, an
+## item's :BUDGET:): delegation always runs on the subscription (the API key
+## variables are cleared), where a cap only cuts work short. Claude may only
+## read, edit, and run the `--check` command.
 
 import std/[json, os, osproc, strutils, times, sequtils]
 
 const
   DefaultModel* = "sonnet"
-  DefaultTurns* = 8
-  DefaultBudget* = 0.50          ## dollars per call
-  MaxTurns* = 30                 ## ceilings: a front agent cannot ask for more
-  MaxBudget* = 2.00
+  DefaultTurns* = 0              ## 0 = no cap (the subscription)
+  DefaultBudget* = 0.0           ## dollars per call; 0 = no cap
   ReportResultLines* = 40        ## Claude's final text, shortened to this
   BaseTools* = ["Read", "Glob", "Grep", "Edit", "Write"]
   ClaudeBillingEnv* = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
@@ -51,8 +50,7 @@ proc validSession(s: string): bool =
   s.len > 0 and s.len <= 64 and s.allCharsInSet({'a'..'f', 'A'..'F', '0'..'9', '-'})
 
 proc parseDelegateArgs*(dir: string; args: seq[string]; o: var DelegateOpts): string =
-  ## Fill `o` from the verb's arguments; "" on success, else the error. Caps
-  ## above the ceilings are lowered to them, never refused.
+  ## Fill `o` from the verb's arguments; "" on success, else the error.
   o = DelegateOpts(dir: dir, model: DefaultModel, turns: DefaultTurns,
                    budget: DefaultBudget)
   if dir.len == 0 or not dir.isAbsolute: return "delegate: no working directory"
@@ -77,14 +75,12 @@ proc parseDelegateArgs*(dir: string; args: seq[string]; o: var DelegateOpts): st
       if e.len > 0: return e
       try: o.turns = parseInt(v) except ValueError: return "delegate: --turns takes a number"
       if o.turns < 1: return "delegate: --turns must be at least 1"
-      o.turns = min(o.turns, MaxTurns)
     of "--budget":
       let e = value(i, a, v)
       if e.len > 0: return e
       try: o.budget = parseFloat(v.strip(chars = {'$', ' '}))
       except ValueError: return "delegate: --budget takes dollars, e.g. 0.50"
       if o.budget <= 0: return "delegate: --budget must be above 0"
-      o.budget = min(o.budget, MaxBudget)
     of "--check":
       let e = value(i, a, v)
       if e.len > 0: return e
@@ -106,12 +102,11 @@ proc allowedTools*(o: DelegateOpts): seq[string] =
 
 proc claudeArgs*(o: DelegateOpts): seq[string] =
   ## `claude` arguments for one delegation (the brief goes on stdin).
-  result = @["-p", "--output-format", "json",
-             "--model", o.model,
-             "--max-turns", $o.turns,
-             "--max-budget-usd", formatFloat(o.budget, ffDecimal, 2),
-             "--permission-mode", "acceptEdits",
-             "--append-system-prompt", BriefPrompt]
+  result = @["-p", "--output-format", "json", "--model", o.model]
+  if o.turns > 0: result.add ["--max-turns", $o.turns]
+  if o.budget > 0: result.add ["--max-budget-usd", formatFloat(o.budget, ffDecimal, 2)]
+  result.add ["--permission-mode", "acceptEdits",
+               "--append-system-prompt", BriefPrompt]
   if o.resume.len > 0: result.add ["--resume", o.resume]
   result.add "--allowedTools"            # variadic: last, so nothing follows it
   result.add allowedTools(o)
@@ -180,8 +175,9 @@ proc readOutcome*(output, errText: string): DelegateOutcome =
 proc formatReport*(o: DelegateOutcome; budget: float; changed: string): string =
   result = "delegate: " & o.status & "\n"
   if o.session.len > 0: result.add "session:  " & o.session & "\n"
-  result.add "cost:     $" & formatFloat(o.cost, ffDecimal, 2) & " of $" &
-             formatFloat(budget, ffDecimal, 2) & "   turns: " & $o.turns & "\n"
+  result.add "cost:     $" & formatFloat(o.cost, ffDecimal, 2) &
+             (if budget > 0: " of $" & formatFloat(budget, ffDecimal, 2) else: "") &
+             "   turns: " & $o.turns & "\n"
   result.add "changed:" & (if changed.strip().len == 0: "  (nothing)\n"
                            else: "\n" & indent2(changed.strip(chars = Newlines)) & "\n")
   if o.text.strip().len > 0:
@@ -236,8 +232,7 @@ const
   NoAgentTag* = "noagent"                 ## a heading tagged so is never dispatched
   AgentsDir* = ".wkb-agents"              ## worktrees + log, under the repo root
   BodyLines* = 60
-  DefaultBatchBudget* = 3.00              ## dollars for all items of one dispatch
-  MaxBatchBudget* = 20.00
+  DefaultBatchBudget* = 0.0               ## dollars for all items of one dispatch; 0 = no cap
   MaxBatchItems* = 20                     ## more needs --max N
 
 proc slugify*(title: string; line: int; file: string): string =
@@ -306,8 +301,9 @@ proc dispatchPacket*(it: DispatchItem): string =
     "branch:   " & it.branch & "\n" &
     "check:    " & (if it.check.len > 0: it.check
                     else: "(none given: use the project's test or build if it is obvious, else say so)") & "\n" &
-    "delegate: " & delegate & "   (Claude; at most $" & budget &
-    " for this item, the editor enforces it)\n"
+    "delegate: " & delegate &
+    (if it.budget > 0: "   (Claude; at most $" & budget & " for this item, the editor enforces it)\n"
+     else: "   (Claude, on the subscription: no turn or dollar cap)\n")
   if it.body.len > 0:
     result.add "body:\n"
     for ln in it.body.splitLines(): result.add "  " & ln & "\n"

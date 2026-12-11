@@ -11,7 +11,7 @@ the editor, unattended, at as little cost in paid tokens as possible:
   nothing. It does the cheap but wordy work: reading the repo, triage,
   the easy items themselves, writing the brief, checking the result.
 - *Claude* (=claude -p=) is paid. It sees only the hard part of a task,
-  from a short, precise brief, under a turn and dollar cap.
+  from a short, precise brief (on the subscription: no turn or dollar cap).
 - *The editor* does the plumbing in plain code: it turns an item into a
   prompt, isolates the run, launches it as a job and writes the outcome
   back into the org file. No model ever decides how to do the plumbing.
@@ -81,7 +81,7 @@ file:     src/wkbenchless.nim:1388          (repo root: /home/.../wkbenchless)
 worktree: /home/.../wkbenchless/.wkb-agents/header-bar-double-click
 branch:   agenda/header-bar-double-click
 check:    nim c -r --hints:off src/test_headerbar.nim
-budget:   claude $0.50, 8 turns, 1 resume
+budget:   claude: no turn or dollar cap (the subscription), 1 resume
 body:
   <the heading's text, up to the next heading, at most ~60 lines>
 #+end_example
@@ -95,7 +95,7 @@ Per-item overrides are heading properties:
 |-------------+-------------------------------+-----------------------------------------|
 | =:AGENT:=   | =3code=                       | =3code= (may delegate), =claude= (direct), =none= |
 | =:MODEL:=   | =sonnet=                      | the Claude model for =delegate=         |
-| =:BUDGET:=  | =0.50=                        | dollars per item, all delegations       |
+| =:BUDGET:=  | none                          | dollars per item, all delegations       |
 | =:CHECK:=   | the project's default check   | the command that says "done"            |
 
 A =TODO= comment in code (=code: true= items) has no heading to hold
@@ -157,7 +157,7 @@ item, never from the command line. It runs, in the worktree:
 
 #+begin_example
 claude -p --output-format json \
-  --model <:MODEL:> --max-turns <turns> --max-budget-usd <remaining budget> \
+  --model <:MODEL:> [--max-turns N] [--max-budget-usd <remaining>]   (only when capped) \
   --permission-mode acceptEdits --allowedTools <edit, read, the check> \
   --append-system-prompt "Work from the brief. Read only the files it names
                           unless that proves impossible; say so if it does." \
@@ -256,10 +256,13 @@ Phase 1 took in part of phases 2 and 3 on request ("delegate all"):
 | the 3code skill                          | =docs/3code/task-agenda-item.md=, copied to =~/.config/3code/skills/= |
 | tests                                    | =src/test_delegate.nim=                |
 
-- *Limits.* =delegate= lowers =--turns= / =--budget= to 30 turns / $2.00 a
-  call. From inside a dispatched worktree it also caps the call at what is
-  left of the item's budget (default $0.50, =:BUDGET:=) and of the batch's
-  (default $3.00, =--batch-budget=), summed from the ledger
+- *Limits* (decided 2026-12-11): none by default. =delegate= clears the API
+  key variables, so Claude always runs on the subscription, where a turn or
+  dollar cap only cuts work short (an 8-turn cap stopped a delegation that
+  had read three files and made its edit). A cap applies only when asked
+  for: =--turns= / =--budget= on =delegate=, and from inside a dispatched
+  worktree what is left of the item's budget (=:BUDGET:=, =--budget=) and
+  of the batch's (=--batch-budget=), summed from the ledger
   =<cache>/wkbenchless/delegate/ledger.tsv=. Parallel repositories can
   overshoot the batch by at most one call each (the ledger is written when
   a call ends).

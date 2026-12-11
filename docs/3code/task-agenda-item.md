@@ -42,6 +42,10 @@ CONSTRAINTS: <rules from 3CODE.md/CLAUDE.md that apply; what must not change>
 DONE WHEN: <the check command> passes
 ```
 
+- If the packet gave no check, add one yourself when the project's build or
+  test is obvious (`wkbenchless ctl delegate --check '<command>' < brief.md`):
+  Claude may run only that command, so without it it cannot build or test,
+  and DONE WHEN must not name a check it was not given.
 - Never run `claude` yourself; only `wkbenchless ctl delegate`.
 - One delegation per item. If the check then fails, at most one more:
   `wkbenchless ctl delegate --resume <session> < followup.md`, where

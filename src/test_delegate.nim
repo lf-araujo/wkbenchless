@@ -9,8 +9,9 @@ block options:
   var o: DelegateOpts
   doAssert parseDelegateArgs("/r", @[], o) == ""
   doAssert o.model == DefaultModel and o.turns == DefaultTurns and o.budget == DefaultBudget
+  doAssert o.turns == 0 and o.budget == 0                     # no caps: the subscription
   doAssert parseDelegateArgs("/r", @["--turns", "99", "--budget", "$9"], o) == ""
-  doAssert o.turns == MaxTurns and o.budget == MaxBudget      # lowered, not refused
+  doAssert o.turns == 99 and o.budget == 9.0                  # as asked, no ceiling
   doAssert parseDelegateArgs("/r", @["--model", "haiku", "--check", "nim c -r t.nim"], o) == ""
   doAssert o.model == "haiku" and o.check == "nim c -r t.nim"
   doAssert parseDelegateArgs("", @[], o).len > 0               # no directory
@@ -26,8 +27,11 @@ block commandLine:
   var o: DelegateOpts
   doAssert parseDelegateArgs("/r", @["--check", "make test", "--resume", "0b7c-12"], o) == ""
   let a = claudeArgs(o)
-  doAssert a[0] == "-p" and "--max-turns" in a and "--max-budget-usd" in a
-  doAssert a[a.find("--max-budget-usd") + 1] == "0.50"
+  doAssert a[0] == "-p" and "--max-turns" notin a and "--max-budget-usd" notin a
+  var capped: DelegateOpts
+  doAssert parseDelegateArgs("/r", @["--turns", "12", "--budget", "0.5"], capped) == ""
+  let c = claudeArgs(capped)
+  doAssert c[c.find("--max-turns") + 1] == "12" and c[c.find("--max-budget-usd") + 1] == "0.50"
   doAssert a[a.find("--resume") + 1] == "0b7c-12"
   let t = a.find("--allowedTools")
   doAssert t > 0 and a[t + 1 .. ^1] == @["Read", "Glob", "Grep", "Edit", "Write", "Bash(make test)"]
@@ -45,6 +49,7 @@ block report:
   let r = formatReport(ok, 0.5, " M src/a.nim\n")
   doAssert r.startsWith("delegate: ok\n") and "cost:     $0.21 of $0.50" in r
   doAssert "  M src/a.nim" in r and "result:\n  changed foo" in r
+  doAssert "cost:     $0.21   turns: 5" in formatReport(ok, 0, "")   # no cap: no "of $"
   let maxed = readOutcome("""{"subtype":"error_max_turns","is_error":true,"session_id":"x",
     "total_cost_usd":0.4,"num_turns":8,"permission_denials":[{"tool_name":"Bash"}]}""", "")
   doAssert maxed.status == "failed (error_max_turns); denied: Bash"
@@ -83,6 +88,9 @@ block dispatchHelpers:
   doAssert "task-agenda-item.md" in p and "file:     /r/a.org:1" in p
   doAssert "wkbenchless ctl delegate --check 'make test' < brief.md" in p
   doAssert "at most $0.25" in p and "  Body text." in p
+  var free = it
+  free.budget = 0
+  doAssert "no turn or dollar cap" in dispatchPacket(free)
   let sc = dispatchScript("/bin/wkb", "/bin/3code", "m.x", it, "/c/p", "/r/.wkb-agents/one-1.log",
                           "/r/.wkb-agents/log.org")
   doAssert sc.startsWith("( cd '/r'") and sc.endsWith("\n)")

@@ -76,16 +76,20 @@ proc vDelegate(app: var App; args: seq[string]; body: string): string =
   if r >= 0:                             # a dispatched item: the editor's caps
     let ledger = readLedger()
     let run = gRuns[r]
-    let itemLeft = run.itemBudget - spentUnder(ledger, run.worktree)
-    var batchSpent = 0.0
-    for x in gRuns:
-      if x.batch == run.batch: batchSpent += spentUnder(ledger, x.worktree)
-    let batchLeft = gBatchBudget.getOrDefault(run.batch, 0.0) - batchSpent
-    let left = min(itemLeft, batchLeft)
-    if left < 0.01:
-      return "delegate: no budget left (item " & money(max(itemLeft, 0)) &
-             ", batch " & money(max(batchLeft, 0)) & ") -- report STATUS: blocked"
-    o.budget = min(o.budget, left)
+    # caps only where one was set (0 = none, the default on the subscription)
+    let batchBudget = gBatchBudget.getOrDefault(run.batch, 0.0)
+    if run.itemBudget > 0 or batchBudget > 0:
+      let itemLeft = if run.itemBudget > 0: run.itemBudget - spentUnder(ledger, run.worktree)
+                     else: Inf
+      var batchSpent = 0.0
+      for x in gRuns:
+        if x.batch == run.batch: batchSpent += spentUnder(ledger, x.worktree)
+      let batchLeft = if batchBudget > 0: batchBudget - batchSpent else: Inf
+      let left = min(itemLeft, batchLeft)
+      if left < 0.01:
+        return "delegate: no budget left (item " & money(max(itemLeft, 0)) &
+               ", batch " & money(max(batchLeft, 0)) & ") -- report STATUS: blocked"
+      o.budget = if o.budget > 0: min(o.budget, left) else: left
   try: createDir(stateDir())
   except CatchableError: return "delegate: cannot create " & stateDir()
   let stem = stateDir() / now().format("yyyyMMdd'T'HHmmss") & "-" & $getCurrentProcessId() &
@@ -132,8 +136,8 @@ proc parseDispatchOpts(args: seq[string]; o: var DispatchOpts; rest: var seq[str
         try:
           let x = parseFloat(v.strip(chars = {'$', ' '}))
           if x <= 0: e = "dispatch: " & a & " must be above 0"
-          elif a == "--budget": o.budget = min(x, MaxBudget)
-          else: o.batchBudget = min(x, MaxBatchBudget)
+          elif a == "--budget": o.budget = x
+          else: o.batchBudget = x
         except ValueError: e = "dispatch: " & a & " takes dollars, e.g. 0.50"
     of "--check":
       e = value(i, a, v)
@@ -183,7 +187,7 @@ proc prepareItem(file: string; line: int; title: string; o: DispatchOpts;
   if c.len > 0 and '\n' notin c and ')' notin c: it.check = c
   let b = bodyProperty(body, "BUDGET")
   if b.len > 0:
-    try: it.budget = min(parseFloat(b.strip(chars = {'$', ' '})), MaxBudget)
+    try: it.budget = max(parseFloat(b.strip(chars = {'$', ' '})), 0.0)
     except ValueError: discard
   ""
 
@@ -209,6 +213,13 @@ proc queueItem(app: var App; it: DispatchItem; batch, model: string): string =
   gRuns.add DispatchRun(worktree: it.worktree, batch: batch, itemBudget: it.budget, job: id)
   "  job " & $id & "  " & it.title & "  -> " & it.branch
 
+proc capOf(a, b: float): float =
+  ## The tighter of two caps, where 0 is none.
+  if a <= 0: b elif b <= 0: a else: min(a, b)
+
+proc capText(x: float): string =
+  if x > 0: money(x) else: "none (the subscription)"
+
 proc newBatch(budget: float): string =
   inc gBatchSeq
   result = now().format("HHmmss") & "-" & $gBatchSeq
@@ -229,8 +240,8 @@ proc dispatchOne(app: var App; file: string; line: int; o: DispatchOpts): string
   if o.dryRun:
     return "dispatch (dry run): would queue\n  " & a.title & "  -> " & it.branch &
            "\npacket:\n" & dispatchPacket(it)
-  let batch = newBatch(min(it.budget, o.batchBudget))
-  "dispatch: 1 item, budget " & money(it.budget) & "\n" & queueItem(app, it, batch, o.model)
+  let batch = newBatch(capOf(it.budget, o.batchBudget))
+  "dispatch: 1 item, budget " & capText(it.budget) & "\n" & queueItem(app, it, batch, o.model)
 
 proc dispatchAll(app: var App; dir: string; o: DispatchOpts): string =
   if not dirExists(dir): return "dispatch: no such folder: " & dir
@@ -253,10 +264,13 @@ proc dispatchAll(app: var App; dir: string; o: DispatchOpts): string =
     return "dispatch: " & $ready.len & " items under " & dir & " -- more than " &
            $o.maxItems & "; narrow it (--tag, a folder) or pass --max " & $ready.len
   var total = 0.0
-  for it in ready: total += it.budget
-  result = "dispatch: " & $ready.len & " items under " & dir & "; Claude at most " &
-           money(min(total, o.batchBudget)) & " in all (" & money(o.batchBudget) &
-           " batch cap)" & (if o.dryRun: " -- dry run, nothing queued" else: "") & "\n"
+  for it in ready:
+    if it.budget <= 0: total = Inf       # one item without a cap: no sum
+    elif total < Inf: total += it.budget
+  let cap = capOf(if total < Inf: total else: 0.0, o.batchBudget)
+  result = "dispatch: " & $ready.len & " items under " & dir & "; Claude " &
+           (if cap > 0: "at most " & money(cap) & " in all" else: "with no dollar cap (the subscription)") &
+           (if o.dryRun: " -- dry run, nothing queued" else: "") & "\n"
   if o.dryRun:
     for it in ready: result.add "  would queue  " & it.title & "  -> " & it.branch & "\n"
   else:
