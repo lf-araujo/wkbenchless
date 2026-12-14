@@ -33,6 +33,7 @@ var
   gBatchBudget: Table[string, float]
   gBatchSeq = 0
   gConfirmDir = ""             ## M-x agenda-dispatch-all: the dry run to confirm
+  gLastAgentSession = ""       ## the session the last queued item went to
   gConfirmAt = 0.0
 
 proc findTool(name: string; fallbacks: openArray[string]): string =
@@ -128,6 +129,7 @@ proc vDelegate(app: var App; args: seq[string]; body: string): string =
 
 type DispatchOpts = object
   dryRun: bool
+  interactive: bool          ## 3code reads its tab (one item, someone there)
   maxItems: int
   budget, batchBudget: float
   check, tag, model: string
@@ -148,6 +150,7 @@ proc parseDispatchOpts(args: seq[string]; o: var DispatchOpts; rest: var seq[str
     case a
     of "": discard
     of "--dry-run": o.dryRun = true
+    of "--interactive": o.interactive = true
     of "--max":
       e = value(i, a, v)
       if e.len == 0:
@@ -213,7 +216,8 @@ proc prepareItem(file: string; line: int; title: string; o: DispatchOpts;
     except ValueError: discard
   ""
 
-proc queueItem(app: var App; it: DispatchItem; batch, model: string): string =
+proc queueItem(app: var App; it: DispatchItem; batch, model: string;
+               interactive = false): string =
   ## Queue one prepared item; returns its report line.
   for r in gRuns:
     if r.worktree == it.worktree and running(app, r.job):
@@ -230,9 +234,12 @@ proc queueItem(app: var App; it: DispatchItem; batch, model: string): string =
   let script = dispatchScript(getAppFilename(), threecode, model, it,
                               pdir / slug & ".packet", agents / slug & ".log",
                               agents / "log.org",
-                              threecodeSandbox(threecode, it.root, it.worktree))
-  let id = submitEval(app, "bash", "agent-" & it.root.extractFilename, script)
+                              threecodeSandbox(threecode, it.root, it.worktree),
+                              interactive)
+  let session = "agent-" & it.root.extractFilename
+  let id = submitEval(app, "bash", session, script)
   if id == 0: return "  skip  " & it.title & "  (no bash session could start)"
+  if gLastAgentSession.len == 0: gLastAgentSession = "bash/" & session
   gRuns.add DispatchRun(worktree: it.worktree, batch: batch, itemBudget: it.budget, job: id)
   "  job " & $id & "  " & it.title & "  -> " & it.branch
 
@@ -264,7 +271,8 @@ proc dispatchOne(app: var App; file: string; line: int; o: DispatchOpts): string
     return "dispatch (dry run): would queue\n  " & a.title & "  -> " & it.branch &
            "\npacket:\n" & dispatchPacket(it)
   let batch = newBatch(capOf(it.budget, o.batchBudget))
-  "dispatch: 1 item, budget " & capText(it.budget) & "\n" & queueItem(app, it, batch, o.model)
+  "dispatch: 1 item, budget " & capText(it.budget) & "\n" &
+    queueItem(app, it, batch, o.model, o.interactive)
 
 proc dispatchAll(app: var App; dir: string; o: DispatchOpts): string =
   if not dirExists(dir): return "dispatch: no such folder: " & dir
@@ -338,7 +346,10 @@ proc dispatchAtCursor*(app: var App) =
   var o: DispatchOpts
   var rest: seq[string]
   discard parseDispatchOpts(@[], o, rest)
+  o.interactive = true       # from the editor: the user is there, in its tab
+  gLastAgentSession = ""
   let report = dispatchOne(app, app.filePath.absolutePath, app.ed.currentLine + 1, o)
+  if gLastAgentSession.len > 0: showSessionTab(app, gLastAgentSession)   # 3code, live
   app.msg = report.splitLines()[^1].strip()
   if report.splitLines().len > 1: showInfoBuffer(app, "dispatch", report)
 
@@ -356,7 +367,11 @@ proc dispatchAllCmd*(app: var App) =
   # (same folder) queues the items.
   let now = epochTime()
   o.dryRun = not (gConfirmDir == dir and now - gConfirmAt <= 60)
+  gLastAgentSession = ""
   var report = dispatchAll(app, dir, o)
+  # Like agenda-dispatch: the agent session's tab comes up, so the runs can
+  # be followed live (the first repository's, when the scope spans several).
+  if gLastAgentSession.len > 0: showSessionTab(app, gLastAgentSession)
   if o.dryRun:
     gConfirmDir = dir; gConfirmAt = now
     report.add "\nM-x agenda-dispatch-all again within a minute to queue these.\n"
@@ -371,8 +386,9 @@ proc registerDispatch*(app: var App) =
     "[--model M] [--turns N] [--budget USD] [--check CMD] [--resume ID] < brief" &
     " -- hand a brief to claude -p (capped); waits, prints a short report", vDelegate)
   registerCtlVerb("agenda-dispatch",
-    "<file> <line> [--dry-run] [--budget USD] [--check CMD] [--model M]" &
-    " -- one TODO heading to 3code, in its own worktree", vDispatch)
+    "<file> <line> [--dry-run] [--interactive] [--budget USD] [--check CMD] [--model M]" &
+    " -- one TODO heading to 3code, in its own worktree (--interactive: 3code" &
+    " reads its tab, the run ends at :q)", vDispatch)
   registerCtlVerb("agenda-dispatch-all",
     "[dir] [--dry-run] [--max N] [--budget USD] [--batch-budget USD] [--check CMD]" &
     " [--tag T] [--model M] -- every TODO/NEXT to 3code, one worktree each", vDispatchAll)

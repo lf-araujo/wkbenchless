@@ -95,6 +95,11 @@ block dispatchHelpers:
                           "/r/.wkb-agents/log.org")
   doAssert sc.startsWith("( cd '/r'") and sc.endsWith("\n)")
   doAssert "'/bin/3code' -x --no-sandbox -m 'm.x' \"$(cat '/c/p')\" < /dev/null" in sc
+  doAssert "< /dev/null 2>&1 | tee '/r/.wkb-agents/one-1.log'" in sc
+  let si = dispatchScript("/bin/wkb", "/bin/3code", "", it, "/c/p", "/r/.wkb-agents/one-1.log",
+                          "/r/.wkb-agents/log.org", interactive = true)
+  doAssert "'/bin/3code' -x --no-sandbox -i \"$(cat '/c/p')\" 2>&1 | tee" in si, si
+  doAssert "< /dev/null" notin si and ":q or Ctrl-D" in si
   doAssert "worktree add -q -b 'agenda/one-1' '/r/.wkb-agents/one-1' HEAD" in sc
 
 block agentStatus:

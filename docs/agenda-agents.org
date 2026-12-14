@@ -57,6 +57,9 @@ Both agents stay command-line programs.
    - builds the *packet* (below);
    - queues =3code "<packet>"= in the bash session =agent-<repo>=, with the
      worktree as the working directory.
+     3code's output streams live in that session's tab (and, through
+     =tee=, into the item's run log); the closing report says how to
+     reopen the session (=3code -r= in the worktree).
 2. *3code works the item* by the fixed procedure in the skill file
    =task-agenda-item.md= (below): it does the item itself, or hands the
    hard part to Claude through =wkbenchless ctl delegate=.

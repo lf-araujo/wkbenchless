@@ -480,15 +480,29 @@ proc logEntry*(st: AgentStatus; title, file: string; line: int;
     result.add "#+begin_example\n" & changed.strip(chars = Newlines) & "\n#+end_example\n"
 
 proc dispatchScript*(self, threecode, model: string; it: DispatchItem;
-                     packetPath, runLog, logOrg: string; sandbox = ""): string =
+                     packetPath, runLog, logOrg: string; sandbox = "";
+                     interactive = false): string =
   ## The bash for one item, in its repo's agent session: make the worktree
   ## (once) with what an untracked build needs, run 3code in it (inside
   ## `sandbox`, an `agentSandbox` prefix), then record the outcome. A
   ## subshell, so a failure cannot end the session's own shell.
+  ##
+  ## `interactive`: 3code reads the session's terminal (`-i`), so what is
+  ## typed in its tab reaches it -- during a turn (queued) and after its
+  ## report, to go on with the same session; `:q` or Ctrl-D ends the run and
+  ## records it. Otherwise (a batch: no one is there to answer) its input is
+  ## /dev/null -- the tab only shows the run, and keys typed there would pile
+  ## up for the session's bash.
   # -x: free models are rarely on 3code's known-good list. --no-sandbox: its
   # own per-command sandbox walls off $HOME, toolchain and `wkbenchless ctl
   # delegate` included; `sandbox` confines the whole run instead.
-  let m = " -x --no-sandbox" & (if model.len > 0: " -m " & shq(model) else: "")
+  let m = " -x --no-sandbox" & (if interactive: " -i" else: "") &
+          (if model.len > 0: " -m " & shq(model) else: "")
+  # The script is sourced from a file (the session's driver), so 3code reading
+  # the terminal cannot swallow the rest of it.
+  let input = if interactive: "" else: " < /dev/null"
+  let note = if interactive: " -- type here to steer it; :q or Ctrl-D ends the run"
+             else: " -- a batch run: read-only here, `3code -r` in the worktree continues it"
   let vcs = "git"
   "( cd " & shq(it.root) & " || exit 1\n" &
   "  ex=$(" & vcs & " rev-parse --git-path info/exclude); mkdir -p \"$(dirname \"$ex\")\"\n" &
@@ -501,9 +515,13 @@ proc dispatchScript*(self, threecode, model: string; it: DispatchItem;
   mirrorScript(it.root, it.worktree) &
   "  cd " & shq(it.worktree) & " || exit 1\n" &
   (if sandbox.len > 0: "  " & gitDirLine(it.worktree) & "\n" else: "") &
-  "  echo " & shq("dispatch: 3code on " & it.title) & "\n" &
+  # Through tee: 3code streams into this session's tab (a terminal, so the
+  # user can follow the run live) and into the run log dispatch-report reads.
+  # 3code only checks stdin for a tty, and it flushes as it streams.
+  "  echo " & shq("dispatch: 3code on " & it.title & note) & "\n" &
+  "  echo " & shq("  log " & runLog) & "\n" &
   "  " & (if sandbox.len > 0: sandbox & " " else: "") & shq(threecode) & m &
-    " \"$(cat " & shq(packetPath) & ")\" < /dev/null > " & shq(runLog) & " 2>&1\n" &
+    " \"$(cat " & shq(packetPath) & ")\"" & input & " 2>&1 | tee " & shq(runLog) & "\n" &
   "  " & shq(self) & " dispatch-report " & shq(runLog) & " " & shq(logOrg) & " " &
     shq(it.file) & " " & shq($it.line) & " " & shq(it.title) & " " &
     shq(it.worktree) & " " & shq(it.branch) & "\n)"
@@ -529,5 +547,6 @@ proc dispatchReport*(args: seq[string]): int =
   except CatchableError: discard
   stdout.write "dispatch: " & st.status & " -- " & args[4] & "\n" &
     "  " & st.summary & "\n" &
-    "  worktree " & args[5] & " (branch " & args[6] & "), log " & args[1] & "\n"
+    "  worktree " & args[5] & " (branch " & args[6] & "), log " & args[1] & "\n" &
+    "  continue the 3code session: cd " & quoteShell(args[5]) & " && 3code -r\n"
   0

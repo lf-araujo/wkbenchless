@@ -491,7 +491,10 @@ proc loadState*() =
   gState.clear()
   let p = statePath()
   if fileExists(p):
-    for line in readFile(p).splitLines():
+    # Unreadable (a sandboxed run sees the file but may not open it): start
+    # with defaults rather than die before the window opens.
+    let text = try: readFile(p) except CatchableError: ""
+    for line in text.splitLines():
       let eq = line.find('=')
       if eq > 0: gState[strutils.strip(line[0 ..< eq])] = strutils.strip(line[eq + 1 .. ^1])
 
@@ -3280,13 +3283,9 @@ proc pollSshWatch*(app: var App) =
       continue
     if epochTime() >= st.nextTry: launchSshProbe(host)
 
-proc noteCtlJob*(app: var App; sessKey: string) =
-  ## A run started over the control socket (Claude in a terminal tab): show its
-  ## session so the output is visible, and remember the tab to return to.
-  if not app.ctlOrigin: return
-  if not app.ctlReturnSet and app.termActive >= 0:
-    app.ctlReturnTab = app.termActive
-    app.ctlReturnSet = true
+proc showSessionTab*(app: var App; sessKey: string) =
+  ## Bring the session `lang/name` to the front of the bottom pane (shown if
+  ## hidden), scrolled to its latest output.
   let parts = sessKey.split('/')
   app.termActive = -1
   app.curLang = parts[0]
@@ -3294,6 +3293,15 @@ proc noteCtlJob*(app: var App; sessKey: string) =
   app.sessionHidden = false
   if app.sessions.hasKey(sessKey) and app.sessions[sessKey] != nil:
     snapToTail(app.sessions[sessKey].pty)
+
+proc noteCtlJob*(app: var App; sessKey: string) =
+  ## A run started over the control socket (Claude in a terminal tab): show its
+  ## session so the output is visible, and remember the tab to return to.
+  if not app.ctlOrigin: return
+  if not app.ctlReturnSet and app.termActive >= 0:
+    app.ctlReturnTab = app.termActive
+    app.ctlReturnSet = true
+  showSessionTab(app, sessKey)
 
 proc maybeReturnTab(app: var App): bool =
   ## Back to the terminal (Claude) once every control-socket run has finished.
