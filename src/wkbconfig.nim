@@ -105,6 +105,41 @@ proc configure*(app: var App) =
   seventeen.closeBg = rgb(0x767676)       # gray [x] (was the pink-red accent)
   seventeen.minBg = rgb(0x767676)         # gray [_] (was the yellow accent)
   registerTheme(seventeen)
+  # "e-paper": the feel of an e-ink reader -- ink on warm grey paper. Emphasis
+  # is typographic, as in print (keywords bold, comments italic), not colour:
+  # the accents are few and muted, like pigment on paper, and the chrome is
+  # flat paper with hairline dividers, no tinted bars, no coloured buttons.
+  var paper = base16Theme("e-paper", [
+    rgb(0xf0ede5), rgb(0xe6e2d8), rgb(0xd5d0c4), rgb(0x76716a),  # paper .. pencil
+    rgb(0x5f5b53), rgb(0x2c2b28), rgb(0x1e1d1b), rgb(0x121211),  # graphite .. ink
+    rgb(0x9a3b2c), rgb(0x7d5a3c), rgb(0x8a6f34), rgb(0x56684b),  # iron red, sepia, ochre, sage
+    rgb(0x4b6767), rgb(0x34506e), rgb(0x1e1d1b), rgb(0x6e5a48)]) # slate, ink blue, (ink), umber
+  paper.ed.style[TokenClass.Keyword] = {FontStyle.bold}       # ink, bold: the e-ink accent
+  paper.ed.style[TokenClass.Preprocessor] = {FontStyle.bold}
+  paper.ed.style[TokenClass.Comment] = {FontStyle.italics}
+  paper.ed.style[TokenClass.LongComment] = {FontStyle.italics}
+  paper.ed.cursorColor = rgb(0x121211)        # an ink caret, not a blue one
+  paper.ed.activeLineBg = rgb(0xf0ede5)       # paper does not light up its line
+  paper.ed.selBg = rgb(0xd9d3c6)              # a pencil wash
+  paper.ed.bracketBg = rgb(0xd5d0c4)
+  paper.ed.scrollBarColor = rgb(0xd5d0c4)
+  paper.ed.scrollBarActiveColor = rgb(0x76716a)
+  paper.ed.scrollTrackColor = rgb(0xf0ede5)
+  paper.srcBlockBg = rgb(0xe8e4da)            # a code block: a slightly toned sheet
+  paper.tabBarBg = rgb(0xf0ede5)              # flat paper chrome ...
+  paper.statusBg = rgb(0xf0ede5)
+  paper.statusFg = rgb(0x5f5b53)
+  paper.dividerColor = rgb(0xd5d0c4)          # ... held apart by hairlines
+  paper.chipBg = rgb(0xf0ede5)
+  paper.chipFg = rgb(0x5f5b53)
+  paper.chipActiveBg = rgb(0xe2ddd2)          # the active tab: a pressed key
+  paper.chipActiveFg = rgb(0x121211)
+  paper.boxBg = rgb(0xf5f3ed)                 # popups: a lighter card on the page
+  paper.boxSelBg = rgb(0xdcd6c9)
+  paper.closeBg = rgb(0x76716a)               # grey [x] and [_]: no traffic lights
+  paper.closeFg = rgb(0xf0ede5)
+  paper.minBg = rgb(0x76716a)
+  registerTheme(paper)
   applyThemeByName(app, "seventeen")    # the default (persisted choice overrides it)
 
   # ---- Your customisations --------------------------------------------------
