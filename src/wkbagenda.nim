@@ -24,7 +24,7 @@
 ## keywords, priorities, tags and dates.
 
 import std/[algorithm, locks, os, osproc, streams, strutils]
-import wkbcore
+import wkbcore, wkbdelegate
 
 const
   AgendaBuffer* = "*agenda*"
@@ -37,6 +37,7 @@ type
     keyword*, priority*, title*: string
     tags*: seq[string]
     scheduled*, deadline*: string
+    check*: string            ## the heading's :CHECK: (what dispatch hands 3code)
     code*: bool               ## a `TODO` comment in code, not a headline
 
 # -- parsing ---------------------------------------------------------------------
@@ -226,6 +227,14 @@ proc scanHeadlines(path, text: string; items: var seq[AgendaItem]) =
       let t = lines[k].strip()
       if t.startsWith("*") or t.startsWith("#"): break
       notePlanning(t, it)
+    # :CHECK: exactly as dispatch reads it: bodyProperty over headingBody.
+    var k = i + 1
+    while k < lines.len and k <= i + BodyLines and
+          not isHeading(lines[k]):
+      let t = lines[k].strip()
+      if t.toUpperAscii.startsWith(":CHECK:"):
+        it.check = t[7 .. ^1].strip(); break
+      inc k
     items.add it
 
 proc scanComments(path, text: string; items: var seq[AgendaItem]) =
@@ -301,6 +310,9 @@ proc agendaText*(dir: string; items: seq[AgendaItem]; repo = false): string =
     if it.deadline.len > 0: plan.add "DEADLINE: " & it.deadline
     if it.scheduled.len > 0: plan.add "SCHEDULED: " & it.scheduled
     if plan.len > 0: result.add "   " & plan.join("  ") & "\n"
+    if it.check.len > 0:
+      result.add "   check: " & it.check &
+        (if checkUsable(it.check): "" else: "  (not passed to 3code: one line, no ')')") & "\n"
 
 type ScanJob = tuple[dir: string; repo: bool; excludes: seq[string]]
 
@@ -345,6 +357,33 @@ proc agendaScope*(start, projects: string): tuple[dir: string; repo: bool] =
   if root.len > 0 and not inProjects: (root, true)
   elif projects.len > 0 and dirExists(projects): (projects, false)
   else: ("", false)
+
+proc agendaEntryTarget*(line: string): tuple[file: string; line: int] =
+  ## The file and line an agenda entry links to (`** TODO [[file:F::N][...]]`);
+  ## ("", 0) when the line is not one.
+  let a = line.find("[[file:")
+  if a < 0: return ("", 0)
+  let close = line.find("]", a + 7)
+  if close < 0: return ("", 0)
+  let target = line[a + 7 ..< close]
+  let sep = target.rfind("::")
+  if sep < 0: return ("", 0)
+  let n = try: parseInt(target[sep + 2 .. ^1]) except ValueError: 0
+  if n < 1: return ("", 0)
+  (target[0 ..< sep], n)
+
+proc agendaShownDir*(): string =
+  ## The folder the agenda buffer lists ("" before the first agenda).
+  shownDir
+
+proc dispatchStart*(filePath, agendaDir, cwd: string): string =
+  ## Where agenda dispatch looks for its repository: the agenda's own folder
+  ## from the agenda buffer, the file's folder from a file, else `cwd`.
+  ## (The agenda buffer's "path" is its name: taken as a path it led to the
+  ## editor's start folder, so dispatch fell back to gAgendaDir.)
+  if filePath == AgendaBuffer and agendaDir.len > 0: agendaDir
+  elif filePath.len > 0 and not filePath.startsWith("*"): filePath.absolutePath.parentDir
+  else: cwd
 
 proc agendaIndex(app: App): int =
   for i, b in app.buffers:

@@ -1,7 +1,7 @@
 ## The agenda's scan: open TODOs in .org / .md / .Rmd files, by rg, grep and
 ## the Nim walk alike.
 import std/[os, sequtils, strutils]
-import wkbagenda
+import wkbagenda, wkbdelegate
 
 let root = getTempDir() / "wkb-agenda-test"
 removeDir(root)
@@ -114,3 +114,54 @@ doAssert agendaScope(repo, "") == (repo, true)
 removeDir(projects)
 removeDir(repo)
 echo "ALL OK"
+
+# Dispatch from the agenda buffer: its entries' links, and its own folder as
+# the scope (not the editor's start folder, which fell back to gAgendaDir).
+doAssert agendaEntryTarget("** TODO [[file:/r/README.org::943][Plan line (x)]]  :gpu:") == ("/r/README.org", 943)
+doAssert agendaEntryTarget("** TODO [#A] [[file:/a b/n.org::2][t]]") == ("/a b/n.org", 2)
+doAssert agendaEntryTarget("* [[file:/r/README.org][README.org]]") == ("", 0)   # a file heading
+doAssert agendaEntryTarget("Ctrl+click an entry to open it") == ("", 0)
+doAssert dispatchStart(AgendaBuffer, "/home/u/Desktop/fastsem", "/home/u") == "/home/u/Desktop/fastsem"
+doAssert dispatchStart(AgendaBuffer, "", "/home/u") == "/home/u"
+doAssert dispatchStart("/home/u/p/notes.org", "/x", "/home/u") == "/home/u/p"
+doAssert dispatchStart("*dispatch*", "/x", "/home/u") == "/home/u"
+echo "agenda dispatch scope ok"
+
+# :CHECK: in the agenda: read as dispatch reads it, shown under the entry,
+# marked when dispatch would drop it.
+block checks:
+  let d = getTempDir() / "wkb-agenda-check"
+  removeDir(d); createDir(d)
+  let text = """* TODO Fix the parser  :gpu:
+:PROPERTIES:
+:CHECK: nim c -r tests/t.nim && FASTSEM_NO_GPU=1 build/t
+:END:
+Body text.
+* TODO Bad check
+:PROPERTIES:
+:CHECK: make test (all)
+:END:
+* TODO No check
+:PROPERTIES:
+:CATEGORY: x
+:END:
+** TODO Child with its own
+:PROPERTIES:
+:CHECK: make child
+:END:
+"""
+  writeFile(d / "t.org", text)
+  let items = scanAgenda(d)
+  doAssert items.len == 4, $items.len
+  doAssert items[0].check == "nim c -r tests/t.nim && FASTSEM_NO_GPU=1 build/t", items[0].check
+  doAssert items[1].check == "make test (all)"
+  doAssert items[2].check == "", items[2].check            # stops at the child heading
+  doAssert items[3].check == "make child"
+  for it in items:                                          # the same value dispatch uses
+    doAssert it.check == bodyProperty(headingBody(text, it.line), "CHECK"), it.title
+  let txt = agendaText(d, items)
+  doAssert "   check: nim c -r tests/t.nim && FASTSEM_NO_GPU=1 build/t\n" in txt, txt
+  doAssert "   check: make test (all)  (not passed to 3code: one line, no ')')" in txt, txt
+  doAssert checkUsable(items[0].check) and not checkUsable(items[1].check)
+  removeDir(d)
+  echo "agenda checks ok"

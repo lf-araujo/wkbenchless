@@ -209,7 +209,7 @@ proc prepareItem(file: string; line: int; title: string; o: DispatchOpts;
                     worktree: root / AgentsDir / slug, branch: "agenda/" & slug,
                     check: o.check, budget: o.budget)
   let c = bodyProperty(body, "CHECK")
-  if c.len > 0 and '\n' notin c and ')' notin c: it.check = c
+  if checkUsable(c): it.check = c
   let b = bodyProperty(body, "BUDGET")
   if b.len > 0:
     try: it.budget = max(parseFloat(b.strip(chars = {'$', ' '})), 0.0)
@@ -341,14 +341,23 @@ proc vDispatchAll(app: var App; args: seq[string]; body: string): string =
 # -- M-x ----------------------------------------------------------------------
 
 proc dispatchAtCursor*(app: var App) =
-  ## M-x agenda-dispatch: the TODO heading at the cursor, to 3code.
-  if app.filePath.len == 0: app.msg = "agenda-dispatch: the buffer has no file"; return
+  ## M-x agenda-dispatch: the TODO heading at the cursor, to 3code. In the
+  ## agenda buffer: the entry at the cursor, in its own file.
+  var file = app.filePath
+  var line = app.ed.currentLine + 1
+  if app.filePath == AgendaBuffer:
+    let t = agendaEntryTarget(app.ed.getLineText(app.ed.currentLine))
+    if t.file.len == 0:
+      app.msg = "agenda-dispatch: put the cursor on an agenda entry"; return
+    file = t.file; line = t.line
+  elif app.filePath.len == 0 or app.filePath.startsWith("*"):
+    app.msg = "agenda-dispatch: the buffer has no file"; return
   var o: DispatchOpts
   var rest: seq[string]
   discard parseDispatchOpts(@[], o, rest)
   o.interactive = true       # from the editor: the user is there, in its tab
   gLastAgentSession = ""
-  let report = dispatchOne(app, app.filePath.absolutePath, app.ed.currentLine + 1, o)
+  let report = dispatchOne(app, file.absolutePath, line, o)
   if gLastAgentSession.len > 0: showSessionTab(app, gLastAgentSession)   # 3code, live
   app.msg = report.splitLines()[^1].strip()
   if report.splitLines().len > 1: showInfoBuffer(app, "dispatch", report)
@@ -356,7 +365,7 @@ proc dispatchAtCursor*(app: var App) =
 proc dispatchAllCmd*(app: var App) =
   ## M-x agenda-dispatch-all: every open TODO of this repository (else of
   ## gAgendaDir), to 3code, each in its own worktree.
-  let start = if app.filePath.len > 0: app.filePath.absolutePath.parentDir else: getCurrentDir()
+  let start = dispatchStart(app.filePath, agendaShownDir(), getCurrentDir())
   let dir = defaultScope(start)
   if dir.len == 0:
     app.msg = "agenda-dispatch-all: not in a repository and no gAgendaDir"; return

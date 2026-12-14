@@ -49,6 +49,11 @@ proc validModel(m: string): bool =
 proc validSession(s: string): bool =
   s.len > 0 and s.len <= 64 and s.allCharsInSet({'a'..'f', 'A'..'F', '0'..'9', '-'})
 
+proc checkUsable*(c: string): bool =
+  ## A check delegate accepts: one command line, no ')'.  The agenda marks the
+  ## others and dispatch drops them, by this one rule.
+  c.len > 0 and '\n' notin c and ')' notin c
+
 proc parseDelegateArgs*(dir: string; args: seq[string]; o: var DelegateOpts): string =
   ## Fill `o` from the verb's arguments; "" on success, else the error.
   o = DelegateOpts(dir: dir, model: DefaultModel, turns: DefaultTurns,
@@ -84,7 +89,7 @@ proc parseDelegateArgs*(dir: string; args: seq[string]; o: var DelegateOpts): st
     of "--check":
       let e = value(i, a, v)
       if e.len > 0: return e
-      if '\n' in v or ')' in v: return "delegate: --check must be one command line without ')'"
+      if not checkUsable(v): return "delegate: --check must be one command line without ')'"
       o.check = v.strip()
     of "--resume":
       let e = value(i, a, v)
@@ -334,7 +339,7 @@ proc slugify*(title: string; line: int; file: string): string =
   for c in file & ":" & $line: h = h * 33 + uint32(ord(c))
   result.add "-" & toHex(h and 0xffff'u32, 4).toLowerAscii
 
-proc isHeading(ln: string): bool =
+proc isHeading*(ln: string): bool =
   ## An org (`* `) or Markdown (`# `) heading.
   if ln.len == 0 or ln[0] notin {'*', '#'}: return false
   var i = 0

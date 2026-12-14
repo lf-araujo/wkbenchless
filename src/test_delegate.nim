@@ -86,7 +86,9 @@ block dispatchHelpers:
                         branch: "agenda/one-1", check: "make test", budget: 0.25)
   let p = dispatchPacket(it)
   doAssert "task-agenda-item.md" in p and "file:     /r/a.org:1" in p
+  doAssert "check:    make test\n" in p                         # 3code reads it here
   doAssert "wkbenchless ctl delegate --check 'make test' < brief.md" in p
+  doAssert checkUsable("make test") and not checkUsable("a) b") and not checkUsable("a\nb")
   doAssert "at most $0.25" in p and "  Body text." in p
   var free = it
   free.budget = 0
