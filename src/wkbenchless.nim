@@ -962,7 +962,7 @@ proc main() =
     let ext = splitFile(app.filePath).ext
     app.ed.lang = fileExtToLanguage(ext)   # set before load: setText highlights now
     app.docLang = langIdOf(ext)            # for LSP
-    app.ed.loadFromFile(app.filePath)
+    app.loadActive()
     noteRecentFile(app.filePath)
     if app.ed.lang in {langOrg, langMarkdown}:
       # Match openFile: inline figures on, base dir for relative image paths.
@@ -978,7 +978,8 @@ proc main() =
     app.ed.setRenderFlag(rfInlineImages)   # for the figure its demo block draws
     app.ed.foldAllPending = true
   app.ed.showLineNumbers = app.ed.lang != langOrg   # on for code/prose; off for org
-  app.buffers = @[BufferState(ed: app.ed, filePath: app.filePath, docLang: app.docLang)]
+  app.buffers = @[BufferState(ed: app.ed, filePath: app.filePath, docLang: app.docLang,
+                              diskBase: app.diskBase)]
   app.curBuf = 0
   loadHistory(app)                       # snapshots + cross-session undo
 

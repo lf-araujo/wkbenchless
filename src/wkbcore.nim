@@ -86,8 +86,11 @@ type
     headingFonts*: array[3, Font]         ## org * / ** / *** headings, each a step smaller
     fontSize*: int                        ## desired editor font size (host applies)
     filePath*, msg*: string
-    activeDiskMtime*: times.Time          ## mtime of app.filePath at last load/save
-                                          ## (used by autoRevertActive)
+    diskBase*: DiskVersion                ## the version on disk the buffer's text
+                                          ## comes from (its last load/save)
+    diskWarned*: DiskVersion              ## a newer one the user was told about
+    pendingOverwrite*: DiskVersion        ## a save over this one awaits confirm...
+    pendingOverwriteAt*: int              ## ...as long as the text stays the same
     running*: bool
     srcEdit*: bool                        ## 4-quadrant (objects+help) vs plain
     pendingPrefix*: string
@@ -163,6 +166,8 @@ type
     editMode*: EditMode
     orgSaved*: seq[string]                ## the org document, by line
     orgFilePath*: string
+    orgDiskBase*: DiskVersion             ## the org file's diskBase, during src-edit
+    orgChanged*: bool                     ## the org buffer had unsaved edits
     editRanges*: seq[tuple[a, b, indent: int]]  ## body ranges [a,b) in orgSaved
   InlineRow* = object
     ## One paragraph of the word-level diff: segments of (text, kind) with kind
@@ -183,9 +188,17 @@ type
   SearchMode* = enum smFind, smReplace
   SearchField* = enum sfQuery, sfReplace
   VimMode* = enum vmNormal, vmInsert, vmVisual, vmVisualLine
+  DiskVersion* = object
+    ## One version of a file on disk. `path` is "" when there is none; `hash`
+    ## (of the bytes) is "" when they were not read.
+    path*: string
+    mtime*: times.Time
+    size*: BiggestInt
+    hash*: string
   BufferState* = object
     ed*: SynEdit
     filePath*, docLang*: string
+    diskBase*: DiskVersion
   Base16* = array[16, Color]   ## base00..base0F, a standard base16 palette
   AppTheme* = object
     ## One theme drives BOTH the editor buffers (`ed`: a SynEdit Theme) and the
@@ -761,19 +774,64 @@ proc extToLangId(ext: string): string =
   of ".js": "javascript"
   else: ""
 
-proc noteDiskMtime*(app: var App) =
-  ## Record the active file's on-disk mtime, so autoRevertActive only fires on a
-  ## *later* external change (not on our own load/save).
-  app.activeDiskMtime =
-    if app.filePath.len > 0 and fileExists(app.filePath):
-      getLastModificationTime(app.filePath)
-    else: times.Time()
+proc diskVersion*(path: string): DiskVersion =
+  ## The file as it is on disk now, not read (no hash).
+  if path.len == 0: return
+  try:
+    let info = getFileInfo(path)
+    if info.kind in {pcFile, pcLinkToFile}:
+      result = DiskVersion(path: path, mtime: info.lastWriteTime, size: info.size)
+  except OSError: discard
+
+proc sameVersion(a, b: DiskVersion): bool =
+  a.path == b.path and a.mtime == b.mtime and a.size == b.size
+
+proc loadWithVersion(ed: var SynEdit; path: string): DiskVersion =
+  ## Load `path` into `ed`; returns the version read. Its time is taken before
+  ## reading, so a write in between shows up as a change afterwards.
+  result = diskVersion(path)
+  result.hash = $secureHash(ed.loadFromFile(path))
+
+proc loadActive*(app: var App) =
+  ## (Re)load the active buffer from app.filePath. Raises if it cannot be read.
+  app.diskBase = loadWithVersion(app.ed, app.filePath)
+
+proc noteSaved(app: var App) =
+  ## The active buffer was just written to its file.
+  app.diskBase = diskVersion(app.filePath)
+  app.diskBase.hash = $secureHash(app.ed.fullText())
+  app.pendingOverwrite = DiskVersion()
+
+proc changedOnDisk(app: var App; now: var DiskVersion): bool =
+  ## Is the active file on disk another version than the buffer's text comes
+  ## from? Any difference counts, not only a later time: sync clients and git
+  ## put files back with old ones. A file whose time moved but whose bytes did
+  ## not (a cloud drive stamping an upload) is no change.
+  now = diskVersion(app.filePath)
+  if now.path.len == 0: return false            # no such file (or a *view*)
+  if app.diskBase.path != app.filePath:         # not loaded through here
+    app.diskBase = now
+    return false
+  if sameVersion(now, app.diskBase): return false
+  if sameVersion(now, app.diskWarned): return true     # known: do not read it again
+  if app.diskBase.hash.len > 0:
+    try:
+      if $secureHash(readFile(app.filePath)) == app.diskBase.hash:
+        now.hash = app.diskBase.hash
+        app.diskBase = now
+        return false
+    except CatchableError: discard
+  true
 
 proc syncActive*(app: var App) =
   ## Write the live active editor back into its buffer slot.
   if app.curBuf >= 0 and app.curBuf < app.buffers.len:
     app.buffers[app.curBuf] =
-      BufferState(ed: app.ed, filePath: app.filePath, docLang: app.docLang)
+      BufferState(ed: app.ed, filePath: app.filePath, docLang: app.docLang,
+                  diskBase: app.diskBase)
+
+var gLastRevertCheck: float = 0.0        ## epochTime of last autoRevert poll
+var gRevertEvery = 0.7                   ## seconds between polls (longer on slow drives)
 
 proc activate(app: var App; idx: int) =
   let b = app.buffers[idx]
@@ -781,7 +839,9 @@ proc activate(app: var App; idx: int) =
   app.filePath = b.filePath
   app.docLang = b.docLang
   app.curBuf = idx
-  app.noteDiskMtime()                     # baseline so we don't self-revert on switch
+  app.diskBase = b.diskBase               # what THIS text comes from: a change made
+                                          # while the tab was hidden still shows
+  gLastRevertCheck = 0.0                  # look now
 
 proc switchToBuffer*(app: var App; idx: int) =
   if idx < 0 or idx >= app.buffers.len or idx == app.curBuf: return
@@ -800,10 +860,8 @@ proc prevBuffer*(app: var App) =
   if app.buffers.len < 2: app.msg = "no other buffers"; return
   switchToBuffer(app, (app.curBuf - 1 + app.buffers.len) mod app.buffers.len)
 
-var gLastRevertCheck: float = 0.0        ## epochTime of last autoRevert poll
-
 proc autoRevertActive*(app: var App): bool =
-  ## Poll the active file's mtime; if it changed on disk since we last
+  ## Poll the active file; if it changed on disk since we last
   ## loaded/saved it AND the buffer has no unsaved edits, reload it in place
   ## (cursor preserved). Never clobbers unsaved edits — a modified buffer just
   ## gets a one-shot status message. Throttled so it costs nothing per frame.
@@ -811,24 +869,28 @@ proc autoRevertActive*(app: var App): bool =
   ## formatter, git) rewrites the file underneath the editor. Returns true if it
   ## changed anything visible (reloaded or set a status message), so the caller
   ## can redraw.
-  if app.filePath.len == 0 or not fileExists(app.filePath): return false
-  let now = epochTime()
-  if now - gLastRevertCheck < 0.7: return false
-  gLastRevertCheck = now
-  let t = getLastModificationTime(app.filePath)
-  if t <= app.activeDiskMtime: return false
+  if app.filePath.len == 0: return false
+  let start = epochTime()
+  if start - gLastRevertCheck < gRevertEvery: return false
+  var disk: DiskVersion
+  let changed = changedOnDisk(app, disk)
+  gLastRevertCheck = epochTime()
+  # On a slow (network) drive the check itself blocks the editor: do it less
+  # often there, so it never takes more than about a twentieth of the time.
+  gRevertEvery = clamp(20 * (gLastRevertCheck - start), 0.7, 30.0)
+  if not changed: return false
   if app.ed.changed:                     # unsaved edits — do not clobber
-    app.activeDiskMtime = t              # (and don't nag again for this change)
+    if sameVersion(disk, app.diskWarned): return false   # said so already
+    app.diskWarned = disk                # (diskBase stays: a save must still ask)
     app.msg = extractFilename(app.filePath) &
               " changed on disk (buffer modified — not reverted)"
     return true
   let pos = app.ed.cursor
-  try: app.ed.loadFromFile(app.filePath)
+  try: app.loadActive()
   except CatchableError:
     app.msg = "auto-revert: cannot read " & extractFilename(app.filePath); return true
   app.ed.markSaved()
   app.ed.gotoPos(min(pos, app.ed.len))
-  app.activeDiskMtime = t
   takeSnapshot(app)                       # an external edit (agent/formatter/git) is a
                                           # moment worth remembering -> into file history
   app.msg = "reverted " & extractFilename(app.filePath) & " (disk changed)"
@@ -875,7 +937,8 @@ proc openFile*(app: var App; path: string) =
   ed.lang = fileExtToLanguage(ext)
   ed.showLineNumbers = ed.lang != langOrg   # on for code/prose; off for org
                                             # notebooks (toggle with C-c n)
-  try: ed.loadFromFile(path)
+  var base: DiskVersion
+  try: base = loadWithVersion(ed, path)
   except CatchableError:
     app.msg = "could not open " & path; return
   if ed.lang in {langOrg, langMarkdown}:
@@ -885,7 +948,8 @@ proc openFile*(app: var App; path: string) =
   if ed.lang in {langOrg, langMarkdown}:
     ed.foldAllPending = true
   app.syncActive()
-  app.buffers.add BufferState(ed: ed, filePath: path, docLang: extToLangId(ext))
+  app.buffers.add BufferState(ed: ed, filePath: path, docLang: extToLangId(ext),
+                              diskBase: base)
   app.activate(app.buffers.high)
   loadHistory(app)                             # snapshots + cross-session undo
   applyOrgStartup(app)                         # #+STARTUP: latexpreview / inlineimages
@@ -1284,16 +1348,26 @@ proc runLine*(app: var App) =
 
 proc saveCmd*(app: var App) =
   ## Save the buffer to its file. A buffer with no file asks for a path
-  ## (as save-as does).
+  ## (as save-as does). If the file changed on disk since it was loaded, the
+  ## first save only says so; save again to overwrite it.
   if app.filePath.len > 1 and app.filePath[0] == '*' and app.filePath[^1] == '*':
     app.msg = app.filePath & " is a view, not a file: nothing to save"
     return
   if app.filePath.len > 0:
+    var disk: DiskVersion
+    if changedOnDisk(app, disk) and
+       not (sameVersion(disk, app.pendingOverwrite) and
+            app.pendingOverwriteAt == app.ed.editStamp()):
+      app.pendingOverwrite = disk
+      app.pendingOverwriteAt = app.ed.editStamp()
+      app.msg = "NOT saved: " & extractFilename(app.filePath) &
+                " changed on disk -- save again to overwrite it, diff-buffer to compare"
+      return
     app.ed.saveToFile(app.filePath); app.ed.markSaved()
+    app.noteSaved()                        # our own save must not trigger a revert
     app.syncActive()                       # write the cleared dirty flag back into the
                                            # buffer snapshot the tab bar reads, else the
                                            # '*' lingers until the next buffer switch
-    app.noteDiskMtime()                    # our own save must not trigger a revert
     persistUndo(app)                       # buffer == file: the undo sidecar is valid
     takeSnapshot(app)                      # a save is a moment worth remembering
     app.msg = "saved"
@@ -1344,10 +1418,13 @@ proc saveBufferAs*(app: var App; path: string) =
   ## Save the buffer to PATH (becoming the buffer's file), for `save-as`.
   var p = expandTilde(path)
   if not isAbsolute(p): p = getCurrentDir() / p
+  if app.filePath.len > 0 and p == absolutePath(app.filePath):
+    saveCmd(app); return                   # a plain save, with its check
   try:
     app.ed.saveToFile(p); app.filePath = p; app.ed.markSaved()
+    app.noteSaved()
     app.syncActive()                       # cleared dirty flag -> tab-bar snapshot
-    app.noteDiskMtime(); app.runHooks("after-save")
+    app.runHooks("after-save")
     app.msg = "saved as " & extractFilename(p)
   except CatchableError as ex:
     app.msg = "save failed: " & ex.msg
@@ -2733,12 +2810,11 @@ proc revertBuffer*(app: var App) =
     return
   app.pendingRevert = false
   let pos = app.ed.cursor
-  try: app.ed.loadFromFile(app.filePath)
+  try: app.loadActive()
   except CatchableError:
     app.msg = "revert: cannot read " & extractFilename(app.filePath); return
   app.ed.markSaved()
   app.ed.gotoPos(min(pos, app.ed.len))
-  app.activeDiskMtime = getLastModificationTime(app.filePath)
   app.msg = "reverted " & extractFilename(app.filePath) & " from disk"
 
 proc toggleSrcEdit*(app: var App) =
@@ -2901,6 +2977,8 @@ proc srcEditEnter(app: var App; sessionWide: bool) =
   app.orgSaved = @[]
   for i in 0 ..< total: app.orgSaved.add app.ed.getLineText(i)
   app.orgFilePath = app.filePath
+  app.orgDiskBase = app.diskBase
+  app.orgChanged = app.ed.changed
 
   var tang: seq[string]
   for idx, r in app.editRanges:
@@ -2953,8 +3031,12 @@ proc srcEditExit*(app: var App) =
     org[r.a ..< r.b] = reindented
 
   app.filePath = app.orgFilePath
+  app.diskBase = app.orgDiskBase
   app.ed.lang = fileExtToLanguage(splitFile(app.orgFilePath).ext)  # before setText
   app.ed.setText(org.join("\n"))
+  # setText clears the flag, but these edits are in no file yet: unmarked, a
+  # quit or an auto-revert would drop them without a word.
+  if app.orgChanged or org != app.orgSaved: app.ed.markChanged()
   app.docLang = ""
   app.editMode = emNone
   app.srcEdit = false
@@ -3651,6 +3733,11 @@ proc recompileConfig*(app: var App) =
       fileArg = getTempDir() / "wkbenchless-scratch.org"
       writeFile(fileArg, app.ed.fullText())
     elif app.ed.changed:
+      var disk: DiskVersion
+      if changedOnDisk(app, disk):
+        app.msg = "not reloaded: " & extractFilename(app.filePath) &
+                  " changed on disk -- save or revert-buffer first"
+        return
       app.ed.saveToFile(app.filePath); app.ed.markSaved()
     let line = app.ed.currentLine
     # Hand the live sessions + terminal off to the new image instead of killing
@@ -3726,7 +3813,7 @@ proc editConfig*(app: var App) =
     note = "created " & p & " -- "
   app.filePath = p
   app.ed.lang = fileExtToLanguage(".nim")
-  app.ed.loadFromFile(p)
+  app.loadActive()
   app.docLang = "nim"
   app.msg = note & "editing config -- apply with C-c r (M-x reload-config)"
 

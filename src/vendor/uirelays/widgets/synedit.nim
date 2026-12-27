@@ -2760,10 +2760,12 @@ proc isBinary(text: string): bool =
   for i in 0 ..< check:
     if text[i] == '\0': return true
 
-proc loadFromFile*(s: var SynEdit; filename: string) =
-  let text = readFile(filename)
-  if text.isBinary: return
-  s.setText(text)
+proc loadFromFile*(s: var SynEdit; filename: string): string {.discardable.} =
+  ## Returns the file's bytes as read: `setText` drops CRs and expands tabs, so
+  ## `fullText` is no record of what is on disk.
+  result = readFile(filename)
+  if result.isBinary: return
+  s.setText(result)
 
 proc saveToFile*(s: var SynEdit; filename: string) =
   writeFile(filename, s.fullText)
