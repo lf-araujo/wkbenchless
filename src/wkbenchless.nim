@@ -881,6 +881,8 @@ proc main() =
     if params.len > 0 and params[0] == "nim-host":    # warm `nimteractive` session
       autoBuild = true            # its first use builds the warm compiler (us, warmnim-build)
       quit(nimHost())
+    var code = 0
+    if runSubcommand(params, code): quit(code)        # a package's helper process
     if params.len > 0 and params[0] == "warmnim-build":   # build the warm Nim compiler (background)
       quit(buildWarmnim())
     if params.len > 0 and params[0] == "install-desktop":   # icon + launcher (Linux)
@@ -957,8 +959,8 @@ proc main() =
   app.objects.setText("Objects\n(run a block: C-c C-c)\n")
   app.help.setText("Help\n(F1 on a word)\n")
   when defined(wkbMatter): wkbmatter.install(app.ed)
-  if paramCount() >= 1 and fileExists(paramStr(1)):
-    app.filePath = paramStr(1)
+  if paramCount() >= 1 and (fileExists(paramStr(1)) or hasUnsent(paramStr(1))):
+    app.filePath = resolvePath(paramStr(1))
     let ext = splitFile(app.filePath).ext
     app.ed.lang = fileExtToLanguage(ext)   # set before load: setText highlights now
     app.docLang = langIdOf(ext)            # for LSP
@@ -1120,6 +1122,7 @@ proc main() =
     if e.kind != NoEvent: needRedraw = true   # any real input/resize/focus event
     app.runHooks("tick")                      # extensions poll their worlds here
                                        # (tox queues, LSP, ...) each wake
+    if app.redraw: needRedraw = true; app.redraw = false
 
     # Start a freshly opened terminal (one the host hasn't spawned yet).
     for i in 0 ..< app.terminals.len:

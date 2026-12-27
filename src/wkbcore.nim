@@ -92,6 +92,7 @@ type
     pendingOverwrite*: DiskVersion        ## a save over this one awaits confirm...
     pendingOverwriteAt*: int              ## ...as long as the text stays the same
     running*: bool
+    redraw*: bool                         ## a hook changed something visible
     srcEdit*: bool                        ## 4-quadrant (objects+help) vs plain
     pendingPrefix*: string
     lastBlockOutput*: string              ## captured output of the last babel run
@@ -792,15 +793,74 @@ proc loadWithVersion(ed: var SynEdit; path: string): DiskVersion =
   result = diskVersion(path)
   result.hash = $secureHash(ed.loadFromFile(path))
 
+type FileBackend* = object
+  ## Files that need more than a read and a write, from a package (wkb-gvfs:
+  ## cloud drives). Registered when the package's module is imported, not in its
+  ## `extend`: the file on the command line opens before that runs.
+  name*: string
+  owns*: proc(path: string): bool            ## is this file ours? Asked often: be quick
+  resolve*: proc(path: string): string       ## the path to open it under
+  unsent*: proc(path: string): bool          ## a save is kept that is not in the file yet
+  load*: proc(ed: var SynEdit; path: string): DiskVersion   ## raises if it cannot
+  save*: proc(app: var App): string
+    ## Write app.ed to app.filePath and set app.diskBase; returns what to tell
+    ## the user. Raises IOError / OSError when nothing was kept.
+  release*: proc(app: var App)
+    ## The user reverts: drop what is unsent. Raises to stop the revert.
+  ## Following changes made elsewhere is the backend's own work, on the "tick"
+  ## hook; app.redraw = true shows them.
+
+var gFileBackends: seq[FileBackend]
+
+proc registerFileBackend*(b: FileBackend) = gFileBackends.add b
+
+proc findBackend(path: string; b: var FileBackend): bool =
+  for x in gFileBackends:
+    if x.owns(path): b = x; return true
+
+proc hasBackend(path: string): bool =
+  var b: FileBackend
+  findBackend(path, b)
+
+proc hasUnsent*(path: string): bool =
+  ## Does a backend keep a save of `path` that is not in the file yet?
+  var b: FileBackend
+  findBackend(path, b) and b.unsent(path)
+
+proc resolvePath*(path: string): string =
+  var b: FileBackend
+  if findBackend(path, b): b.resolve(path) else: path
+
+var gSubcommands: Table[string, proc(args: seq[string]): int]
+
+proc registerSubcommand*(name: string; run: proc(args: seq[string]): int) =
+  ## `wkbenchless <name> <args>` runs this and exits, with no window: for a
+  ## package's helper processes. At import, like registerFileBackend.
+  gSubcommands[name] = run
+
+proc runSubcommand*(params: seq[string]; code: var int): bool =
+  if params.len == 0 or params[0] notin gSubcommands: return false
+  code = gSubcommands[params[0]](params[1 .. ^1])
+  true
+
+proc loadVersion(ed: var SynEdit; path: string): DiskVersion =
+  var b: FileBackend
+  if findBackend(path, b): b.load(ed, path) else: loadWithVersion(ed, path)
+
 proc loadActive*(app: var App) =
   ## (Re)load the active buffer from app.filePath. Raises if it cannot be read.
-  app.diskBase = loadWithVersion(app.ed, app.filePath)
+  app.diskBase = loadVersion(app.ed, app.filePath)
 
-proc noteSaved(app: var App) =
-  ## The active buffer was just written to its file.
+proc writeActive(app: var App): string =
+  ## Write the active buffer to its file and note the version; returns what to
+  ## tell the user. Raises IOError / OSError when it could not be written.
+  app.pendingOverwrite = DiskVersion()
+  var b: FileBackend
+  if findBackend(app.filePath, b): return b.save(app)
+  app.ed.saveToFile(app.filePath); app.ed.markSaved()
   app.diskBase = diskVersion(app.filePath)
   app.diskBase.hash = $secureHash(app.ed.fullText())
-  app.pendingOverwrite = DiskVersion()
+  "saved"
 
 proc changedOnDisk(app: var App; now: var DiskVersion): bool =
   ## Is the active file on disk another version than the buffer's text comes
@@ -869,7 +929,7 @@ proc autoRevertActive*(app: var App): bool =
   ## formatter, git) rewrites the file underneath the editor. Returns true if it
   ## changed anything visible (reloaded or set a status message), so the caller
   ## can redraw.
-  if app.filePath.len == 0: return false
+  if app.filePath.len == 0 or hasBackend(app.filePath): return false
   let start = epochTime()
   if start - gLastRevertCheck < gRevertEvery: return false
   var disk: DiskVersion
@@ -902,7 +962,7 @@ proc loadRecentFiles*(): seq[string] =
   try:
     for line in lines(recentFilesPath()):
       let p = strutils.strip(line)
-      if p.len > 0 and fileExists(p): result.add p
+      if p.len > 0 and (hasBackend(p) or fileExists(p)): result.add p   # do not ask a slow drive
   except CatchableError: discard
 
 proc noteRecentFile*(path: string) =
@@ -922,6 +982,7 @@ proc noteRecentFile*(path: string) =
 proc applyOrgStartup*(app: var App)   # fwd decl: honours #+STARTUP: on open
 
 proc openFile*(app: var App; path: string) =
+  let path = resolvePath(path)
   noteRecentFile(path)
   for i, b in app.buffers:
     if b.filePath == path: switchToBuffer(app, i); return   # already open
@@ -938,7 +999,8 @@ proc openFile*(app: var App; path: string) =
   ed.showLineNumbers = ed.lang != langOrg   # on for code/prose; off for org
                                             # notebooks (toggle with C-c n)
   var base: DiskVersion
-  try: base = loadWithVersion(ed, path)
+  let unsent = hasUnsent(path)
+  try: base = loadVersion(ed, path)
   except CatchableError:
     app.msg = "could not open " & path; return
   if ed.lang in {langOrg, langMarkdown}:
@@ -953,7 +1015,8 @@ proc openFile*(app: var App; path: string) =
   app.activate(app.buffers.high)
   loadHistory(app)                             # snapshots + cross-session undo
   applyOrgStartup(app)                         # #+STARTUP: latexpreview / inlineimages
-  app.msg = "opened " & extractFilename(path)
+  app.msg = "opened " & extractFilename(path) &
+            (if unsent: " -- your last save, not sent yet" else: "")
 
 proc showInfoBuffer*(app: var App; name, text: string) =
   ## Show TEXT in a reusable, non-file info buffer named `*<name>*` (e.g.
@@ -1353,7 +1416,16 @@ proc saveCmd*(app: var App) =
   if app.filePath.len > 1 and app.filePath[0] == '*' and app.filePath[^1] == '*':
     app.msg = app.filePath & " is a view, not a file: nothing to save"
     return
-  if app.filePath.len > 0:
+  if hasBackend(app.filePath):
+    var told: string
+    try: told = app.writeActive()
+    except CatchableError as ex:
+      app.msg = "NOT saved: " & ex.msg; return
+    app.syncActive()
+    takeSnapshot(app)
+    app.msg = told
+    app.runHooks("after-save")
+  elif app.filePath.len > 0:
     var disk: DiskVersion
     if changedOnDisk(app, disk) and
        not (sameVersion(disk, app.pendingOverwrite) and
@@ -1363,8 +1435,7 @@ proc saveCmd*(app: var App) =
       app.msg = "NOT saved: " & extractFilename(app.filePath) &
                 " changed on disk -- save again to overwrite it, diff-buffer to compare"
       return
-    app.ed.saveToFile(app.filePath); app.ed.markSaved()
-    app.noteSaved()                        # our own save must not trigger a revert
+    discard app.writeActive()              # our own save must not trigger a revert
     app.syncActive()                       # write the cleared dirty flag back into the
                                            # buffer snapshot the tab bar reads, else the
                                            # '*' lingers until the next buffer switch
@@ -1420,12 +1491,15 @@ proc saveBufferAs*(app: var App; path: string) =
   if not isAbsolute(p): p = getCurrentDir() / p
   if app.filePath.len > 0 and p == absolutePath(app.filePath):
     saveCmd(app); return                   # a plain save, with its check
+  let was = app.filePath
   try:
-    app.ed.saveToFile(p); app.filePath = p; app.ed.markSaved()
-    app.noteSaved()
+    app.filePath = p
+    var told: string
+    try: told = app.writeActive()
+    except CatchableError: app.filePath = was; raise
     app.syncActive()                       # cleared dirty flag -> tab-bar snapshot
     app.runHooks("after-save")
-    app.msg = "saved as " & extractFilename(p)
+    app.msg = "saved as " & extractFilename(p) & (if told != "saved": ": " & told else: "")
   except CatchableError as ex:
     app.msg = "save failed: " & ex.msg
 
@@ -2579,7 +2653,7 @@ proc loadHistory*(app: var App) =
   ## taken -- undoing against a changed file would corrupt the text.
   app.snaps.setLen(0)
   app.histPreview = -1
-  if app.filePath.len == 0 or not fileExists(app.filePath): return
+  if app.filePath.len == 0 or not (hasBackend(app.filePath) or fileExists(app.filePath)): return
   try:
     let sj = parseJson(readFile(histDir() / histKey(app) & ".snaps.json"))
     for s in sj{"snaps"}:
@@ -2804,12 +2878,18 @@ proc revertBuffer*(app: var App) =
   if app.editMode != emNone: app.msg = "exit src-edit first (C-c e)"; return
   if app.filePath.len == 0 or not fileExists(app.filePath):
     app.msg = "no file on disk to revert to"; return
-  if app.ed.changed and not app.pendingRevert:      # guard unsaved work
+  if (app.ed.changed or hasUnsent(app.filePath)) and not app.pendingRevert:   # guard unsaved work
     app.pendingRevert = true
     app.msg = "unsaved -- revert-buffer again to discard and reload from disk"
     return
   app.pendingRevert = false
   let pos = app.ed.cursor
+  var b: FileBackend
+  if findBackend(app.filePath, b) and b.unsent(app.filePath):
+    takeSnapshot(app)                    # history keeps what is dropped
+    try: b.release(app)
+    except CatchableError as ex:
+      app.msg = "revert: " & ex.msg; return
   try: app.loadActive()
   except CatchableError:
     app.msg = "revert: cannot read " & extractFilename(app.filePath); return
@@ -3734,11 +3814,11 @@ proc recompileConfig*(app: var App) =
       writeFile(fileArg, app.ed.fullText())
     elif app.ed.changed:
       var disk: DiskVersion
-      if changedOnDisk(app, disk):
+      if not hasBackend(app.filePath) and changedOnDisk(app, disk):
         app.msg = "not reloaded: " & extractFilename(app.filePath) &
                   " changed on disk -- save or revert-buffer first"
         return
-      app.ed.saveToFile(app.filePath); app.ed.markSaved()
+      discard app.writeActive()
     let line = app.ed.currentLine
     # Hand the live sessions + terminal off to the new image instead of killing
     # them: their pty masters survive execv (CLOEXEC cleared) and, because execv

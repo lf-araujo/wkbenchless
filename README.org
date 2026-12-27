@@ -196,6 +196,7 @@ addChannel("~/src/my-channel")                     # or a folder
 | wkb-collab           | P2P co-editing over Tox (CRDT), and a channel other packages use |
 | wkb-copilot          | GitHub Copilot ghost-text completion                            |
 | wkb-file-search      | nim-whisker's file search for agents (find-file, related, recent-files), allowlisted; opened files fed to the desktop's recent list and Zeitgeist |
+| wkb-gvfs             | safe saves on cloud drives mounted by GVFS: local first, uploaded, checked |
 | wkb-package-template | a starting point for your own                                   |
 
 ** Writing a package
