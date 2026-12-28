@@ -23,7 +23,8 @@ when defined(linux):
   # Linux renders on the GPU by default (config.nims): FigDraw into a siwin
   # window. Both need Nim >= 2.4; built with an older Nim, wkbenchless falls
   # back to the CPU X11 driver and these go unused.
-  requires "figdraw >= 0.46.4"
+  # Capped: figdraw 0.54 needs a siwin newer than any release (threaded frames).
+  requires "figdraw >= 0.46.4 & <= 0.53.2"
   requires "siwin >= 1.1.2"
 
 task test, "Build and run the deterministic test suite (src/test_*.nim)":
