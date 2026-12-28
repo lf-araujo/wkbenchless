@@ -43,8 +43,6 @@ jobs:
             libfontconfig1-dev libfreetype6-dev
 
       # -- C toolchain: MSYS2 (Windows), pkg-config (macOS) ---------------------
-      # The Tox tunnel (nim-tuntox + c-toxcore) moved to the wkb-collab package,
-      # which builds it; the editor itself no longer links toxcore.
       - name: Set up MSYS2 (Windows)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
