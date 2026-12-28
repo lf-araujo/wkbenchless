@@ -86,7 +86,7 @@ Cocoa backend, Windows the winapi one.
 #+begin_src sh
 nimble run          # build + run
 # or
-nim c -o:wkbenchless src/wkbenchless.nim
+nim c -d:release -o:wkbenchless src/wkbenchless.nim
 ./wkbenchless file.org
 #+end_src
 

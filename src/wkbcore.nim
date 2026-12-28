@@ -3626,7 +3626,7 @@ proc detectRebuildCmd*(): string =
   ## toolchain/nim/bin (it finds its own stdlib beside it) and, if present, zig
   ## as the hermetic C backend (single binary, ships its own libc, cross-
   ## compiles -- the user's pick over tcc). Falls back to the system `nim`.
-  let base = "c --hints:off -o:wkbenchless src/wkbenchless.nim"
+  let base = "c -d:release --hints:off -o:wkbenchless src/wkbenchless.nim"
   let dir = getAppDir()
   let bnim = dir / "toolchain" / "nim" / "bin" / "nim"
   let bzig = dir / "toolchain" / "zig" / "zig"
