@@ -32,6 +32,8 @@ type
     viewShown: int        ## driverView: bytes of `viewLine` already on screen
     tapping*: bool        ## an async session job is in flight: `drain` also feeds `tap`
     tap*: string          ## raw output since the in-flight job started (wkbsession)
+    muted*: bool          ## output goes to `tap` only, not the pane (a quiet query,
+                          ## code being staged on a remote host)
     tmuxTarget*: string   ## non-empty: the child is `tmux -CC` and this names the
                           ## session to type into (see the control-mode adapter)
     ctlActive*: bool      ## control mode has started (its DCS was seen)
@@ -44,6 +46,7 @@ type
     else:
       master*: cint       ## -1 when not running
       pid*: Pid
+      wpend*: string      ## input written but not yet taken by the child
   PtyTerm* = Pty          ## the in-pane terminal is a bare Pty (name kept for the host)
 
 # ============================ platform primitives ============================
@@ -286,22 +289,28 @@ else:
 
   proc ptAlive(t: Pty): bool = t.master >= 0
   proc ptSetSize(t: var Pty; rows, cols: int) = setSizeFd(t.master, rows, cols)
+  proc flushPending(t: var Pty) =
+    ## Write what the child has room for now; the rest waits in `wpend`.
+    var off = 0
+    while off < t.wpend.len:
+      let w = write(t.master, unsafeAddr t.wpend[off], t.wpend.len - off)
+      if w > 0: off += w
+      elif w < 0 and errno == EINTR: continue
+      else: break                               # EAGAIN (full) or an error
+    if off > 0: t.wpend = t.wpend[off .. ^1]
   proc ptWrite(t: var Pty; s: string) =
     # The master is non-blocking and a macOS pty buffers only ~1 KB: a single
-    # write() of a large chunk (staged code) is routinely partial, and dropping
-    # the rest silently corrupts what the REPL receives. Loop until it's all in.
+    # write() of a large chunk (staged code) is routinely partial. What does
+    # not fit is kept, in order, and written as the child reads -- every read
+    # flushes it. Never wait here: a child that stops reading (an ssh link that
+    # stalled, a REPL busy for an hour) used to hold the whole editor in this
+    # loop for up to ten seconds per write.
     if t.master < 0 or s.len == 0: return
-    var off, waited = 0
-    while off < s.len:
-      let w = write(t.master, unsafeAddr s[off], s.len - off)
-      if w > 0:
-        off += w; waited = 0
-      elif w < 0 and (errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR):
-        if waited >= 10_000: return            # the child stopped reading
-        sleep(1); inc waited
-      else: return
+    t.wpend.add s
+    flushPending(t)
   proc ptReadAvail(t: var Pty; b: var array[8192, char]): int =
     if t.master < 0: return -1
+    if t.wpend.len > 0: flushPending(t)
     let n = read(t.master, addr b[0], b.len)
     if n > 0: return n
     elif n == 0: (t.master = -1; return -1)     # EOF: child exited
@@ -521,7 +530,7 @@ proc drain*(t: var Pty): int =
       total += n
       var chunk = newString(n)
       copyMem(addr chunk[0], addr b[0], n)
-      recordOutput(t, chunk)
+      if not t.muted: recordOutput(t, chunk)
       # Whoever drains (the live pane's pump or the job poller), the in-flight
       # async job sees every byte -- a single reader, no race for the output.
       if t.tapping: t.tap.add chunk

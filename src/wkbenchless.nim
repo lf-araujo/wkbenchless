@@ -84,6 +84,7 @@ proc langLabel(app: App): string =
   of langNim: "Nim"
   of langPython: "Python"
   of langR: "R"
+  of langBash: "Shell"
   of langRust: "Rust"
   of langMarkdown: "Markdown"
   of langJs: "JavaScript"
@@ -959,8 +960,30 @@ proc main() =
   app.objects.setText("Objects\n(run a block: C-c C-c)\n")
   app.help.setText("Help\n(F1 on a word)\n")
   when defined(wkbMatter): wkbmatter.install(app.ed)
-  if paramCount() >= 1 and (fileExists(paramStr(1)) or hasUnsent(paramStr(1))):
-    app.filePath = resolvePath(paramStr(1))
+  # `--screenshot PATH [--screenshot-delay MS]`: start, draw, save the window
+  # as a PNG and quit -- for docs and for checking UI work without a desktop
+  # screenshot tool (GNOME keeps those out).
+  var cliFiles: seq[string]
+  var shotPath = ""
+  var shotDelay = 1500
+  block:
+    var i = 1
+    while i <= paramCount():
+      let p = paramStr(i)
+      if p in ["--goto", "--screenshot", "--screenshot-delay"]:
+        let v = if i < paramCount(): paramStr(i + 1) else: ""
+        if p == "--screenshot": shotPath = absolutePath(v)
+        elif p == "--screenshot-delay":
+          try: shotDelay = max(0, parseInt(v)) except ValueError: discard
+        i += 2; continue
+      if not p.startsWith("-"): cliFiles.add p
+      inc i
+  if shotPath.len > 0 and not canScreenshot():
+    stderr.writeLine "wkbenchless: --screenshot needs the GPU driver"
+    quit(2)
+  let shotAt = epochTime() + shotDelay / 1000
+  if cliFiles.len >= 1 and (fileExists(cliFiles[0]) or hasUnsent(cliFiles[0])):
+    app.filePath = resolvePath(cliFiles[0])
     let ext = splitFile(app.filePath).ext
     app.ed.lang = fileExtToLanguage(ext)   # set before load: setText highlights now
     app.docLang = langIdOf(ext)            # for LSP
@@ -993,12 +1016,8 @@ proc main() =
   # More files on the command line: each in a buffer (tab) of its own, the
   # first one staying in front.
   if app.filePath.len > 0:
-    var i = 2
-    while i <= paramCount():
-      let p = paramStr(i)
-      if p == "--goto": i += 2; continue
-      if not p.startsWith("-") and fileExists(p): openFile(app, absolutePath(p))
-      inc i
+    for p in cliFiles[1 .. ^1]:
+      if fileExists(p): openFile(app, absolutePath(p))
     if app.curBuf != 0: switchToBuffer(app, 0)
 
   configure(app)            # user config (wkbconfig.nim) -- full-typed, no ABI
@@ -1027,6 +1046,8 @@ proc main() =
       applyThemeByName(app, gState["theme"])
     if gState.hasKey("bufferTabs"):         # restore whether buffer tabs were on
       gBufferTabs = gState["bufferTabs"] == "true"
+    if gState.hasKey("stickyHeadings"):    # restore whether headings stay pinned
+      gStickyHeadings = gState["stickyHeadings"] == "true"
     if gState.hasKey("toolbar"):           # restore whether the top bar shows
       gToolbar = gState["toolbar"] == "true"
     if gState.hasKey("fontSize"):          # restore the last font size
@@ -1192,6 +1213,7 @@ proc main() =
 
     # Skip the whole frame when nothing changed (idle CPU ~0). A pending reload
     # must still run its re-exec, so never skip while it's queued.
+    if shotPath.len > 0: needRedraw = true   # --screenshot: keep drawing till it's taken
     if not needRedraw and not app.reloadPending: continue
     needRedraw = false
 
@@ -1618,6 +1640,7 @@ proc main() =
                 else: ""
         let want = gReadingMargins.getOrDefault(ext, 0)
         app.ed.readingMargin = min(want, max(0, (editorRect.w - 240) div 2))  # keep >=240px of text
+      app.ed.stickyHeadings = gStickyHeadings
       let act = app.ed.draw(evFor("editor"), editorRect, focused = app.focus == "editor" and not overlay)
       if act.kind == ctrlClick:              # Ctrl+click: an org link opens it,
         app.ed.gotoPos(act.pos)              # a [cite:@key] jumps to its BibTeX
@@ -1987,6 +2010,20 @@ proc main() =
           discard drawText(app.font, it.r.x + 8, it.r.y + 3, it.label, rfg, rbg)
 
     refresh()
+    if app.shotPending and screenshotResult.len > 0:   # `ctl screenshot` answered
+      app.shotPending = false
+      app.msg = "screenshot " & screenshotResult
+    if shotPath.len > 0:                   # --screenshot: once settled, then quit
+      if screenshotResult.len > 0 and not app.shotPending:
+        let ok = screenshotResult.startsWith("ok")
+        (if ok: stdout else: stderr).writeLine screenshotResult
+        if ok: app.running = false
+        else: quit(1)
+      elif epochTime() >= shotAt and not app.shotPending and
+           screenshotResult.len == 0:
+        discard requestScreenshot(shotPath)
+        app.shotPending = true
+        needRedraw = true
 
     if configNotStarted:                   # the window is up: now config.nim
       configNotStarted = false

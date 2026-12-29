@@ -38,6 +38,11 @@ type
       ## second ssh connection -- a second channel can be refused outright by
       ## a server that caps sessions per connection (sshd's MaxSessions), no
       ## matter how many times the one channel it does allow logs back in.
+    stageSend*: proc(pty: var Pty; code, nonce: string): tuple[path, marker: string]
+      ## `stage` without the wait: types the code's staging into the session
+      ## and returns the path it will be at and the marker the host prints once
+      ## it is written. The run starts when the marker shows up (pollSession),
+      ## so a slow host never holds the editor. nil = use `stage`.
     writeBytesCode*: proc(bytes: openArray[byte]; path, marker: string): string
       ## REPL-specific source that writes `bytes` to `path` then prints
       ## `marker` on its own line -- the byte-value encoding (not a base64 or
@@ -56,6 +61,11 @@ type
     path: string
     beginTok, endTok: string
     output*: string                    ## captured output, once done
+    quiet*: bool                       ## an internal query: kept out of the pane
+    stageMarker: string                ## staging on a remote host: wait for this
+    stagePath: string                  ## where the staged code lands
+    stagedAt: float
+    nonce: string
     started*, finished*: float         ## epochTime; 0 while unset
   StartPhase* = enum
     spReady    ## handshake done (the default -- a local session is ready at once)
@@ -193,6 +203,15 @@ proc startSession*(spec: ReplSpec): Session =
   if spec.launch.len > 0:
     pty.tapping = true                            # see hsRead
     return Session(pty: pty, spec: spec, phase: spLaunch, hsWaitStart: epochTime())
+  if spec.stage != nil or spec.stageSend != nil:
+    # A REPL on another host (plain ssh): connecting and starting the
+    # interpreter there takes as long as the network and the host take, so the
+    # handshake goes on frame by frame (spPriming) instead of waiting here --
+    # this wait, up to two minutes, froze the editor on a slow server.
+    pty.tapping = true
+    pty.feed(spec.prime)
+    pty.feed(spec.ready)
+    return Session(pty: pty, spec: spec, phase: spPriming, hsWaitStart: epochTime())
   result = Session(pty: pty, spec: spec)
   result.pty.feed(spec.prime)
   result.pty.feed(spec.ready)                    # sync past banner + prime echo
@@ -310,6 +329,9 @@ proc advanceStart(s: Session) =
   else: discard
 
 var gRunSeq = 0   ## monotonic per-process counter -> a unique nonce per run
+var gStageTimeout* = 60.0
+  ## seconds a remote host has to confirm a block was written before the run
+  ## fails (it is waited for frame by frame: nothing blocks meanwhile)
 
 proc stageCode(s: Session; code, nonce: string): tuple[path: string; local: bool] =
   ## Where the interpreter reads this run's code from: the spec's stager (a
@@ -363,11 +385,30 @@ proc startNext(s: Session) =
   let nonce = "N" & $gRunSeq
   j.beginTok = markerBegin & " " & nonce
   j.endTok = markerEnd & " " & nonce
+  j.nonce = nonce
+  s.pty.tap = ""
+  s.pty.tapping = true
+  if s.spec.stageSend != nil:
+    # A remote host: type the staging now, start the run once the host says
+    # the file is written (pollSession). The staging's echo stays out of the pane.
+    let (path, marker) = s.spec.stageSend(s.pty, j.code, nonce)
+    j.code = ""
+    j.state = jsRunning
+    j.started = epochTime()
+    s.job = j
+    if path.len == 0:
+      s.pty.tap = j.beginTok & "\nError: could not send the block to the session's host\n" &
+                  j.endTok & "\n"
+      return
+    j.stagePath = path
+    j.stageMarker = marker
+    j.stagedAt = epochTime()
+    s.pty.muted = true
+    return
   let (path, local) = stageCode(s, j.code, nonce)
   if local: j.path = path        # finish() deletes it; a remote copy is the stager's
   j.code = ""
-  s.pty.tap = ""
-  s.pty.tapping = true
+  s.pty.muted = j.quiet
   if path.len > 0:
     s.pty.feed(s.spec.run.replace("{file}", path).replace("{nonce}", nonce))
   else:                          # nothing to run: complete the job with the error
@@ -386,13 +427,15 @@ proc finish(s: Session; j: RunJob; state: JobState; output: string) =
   if s.job == j:
     s.job = nil
     s.pty.tapping = false
+    s.pty.muted = false
     s.pty.tap = ""
 
-proc submit*(s: Session; code: string): RunJob =
+proc submit*(s: Session; code: string; quiet = false): RunJob =
   ## Queue `code` for this session; returns immediately. Starts it now if the
-  ## session is idle.
+  ## session is idle. `quiet`: an internal query (objects, help) whose output
+  ## stays out of the pane.
   inc gJobSeq
-  result = RunJob(id: gJobSeq, state: jsQueued, code: code)
+  result = RunJob(id: gJobSeq, state: jsQueued, code: code, quiet: quiet)
   s.queue.add result
   startNext(s)
 
@@ -439,6 +482,18 @@ proc pollSession*(s: Session): seq[RunJob] =
     s.queue.setLen(0)
     return
   let j = s.job
+  if j.stageMarker.len > 0:                    # remote staging: written yet?
+    if j.stageMarker in s.pty.tap:
+      j.stageMarker = ""
+      s.pty.tap = ""
+      s.pty.muted = j.quiet
+      s.pty.feed(s.spec.run.replace("{file}", j.stagePath).replace("{nonce}", j.nonce))
+    elif epochTime() - j.stagedAt > gStageTimeout:
+      finish(s, j, jsDone, "Error: the host did not confirm it received the block (" &
+             $max(1, int(gStageTimeout + 0.5)) & " s)")
+      result.add j
+      startNext(s)
+    return
   if j.endTok in s.pty.tap:
     finish(s, j, jsDone, extractOutput(s.pty.tap, j.beginTok, j.endTok))
     result.add j

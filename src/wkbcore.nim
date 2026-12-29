@@ -93,6 +93,7 @@ type
     pendingOverwriteAt*: int              ## ...as long as the text stays the same
     running*: bool
     redraw*: bool                         ## a hook changed something visible
+    shotPending*: bool                    ## a screenshot waits for the next frame
     srcEdit*: bool                        ## 4-quadrant (objects+help) vs plain
     pendingPrefix*: string
     lastBlockOutput*: string              ## captured output of the last babel run
@@ -530,7 +531,9 @@ proc setState*(key, val: string) =
 proc sshControlPath*(): string =
   ## A per-user/host/port master socket shared by the interactive login and the
   ## marker sessions, so a password host is authenticated ONCE.
-  getHomeDir() / ".ssh" / "wkb-cm-%C"
+  ## (WKB_SSH_CONTROL_PATH overrides it: the tests point it at a fake master.)
+  result = getEnv("WKB_SSH_CONTROL_PATH")
+  if result.len == 0: result = getHomeDir() / ".ssh" / "wkb-cm-%C"
 
 proc sshKeepAliveOpts(): seq[string] =
   ## On every master-carrying invocation: keep the connection honest across
@@ -622,13 +625,20 @@ proc remoteSpec(base: ReplSpec; host: string; dir = ""; meth = "";
   # many times the one channel it does allow logged back in -- the interactive
   # shell was already using the only slot the server would grant.
   let tag = "s" & $getCurrentProcessId() & "-" & $(epochTime() * 1000).int64
-  result.stage = proc(pty: var Pty; code, nonce: string): string =
-    if base.writeBytesCode == nil: return ""
+  let send = proc(pty: var Pty; code, nonce: string): tuple[path, marker: string] =
+    if base.writeBytesCode == nil: return ("", "")
     let f = ".wkbenchless-run/" & tag & "-" & nonce & ".src"
     let marker = "WKBSTAGE" & nonce
     var bytes = newSeq[byte](code.len)
     for i in 0 ..< code.len: bytes[i] = byte(code[i])
     pty.feed(base.writeBytesCode(bytes, f, marker))
+    (f, marker)
+  # Runs use `stageSend` and wait for the marker frame by frame; `stage`, which
+  # waits here, is only for a synchronous `runBlock`.
+  result.stageSend = if base.writeBytesCode == nil: nil else: send
+  result.stage = proc(pty: var Pty; code, nonce: string): string =
+    let (f, marker) = send(pty, code, nonce)
+    if f.len == 0: return ""
     if marker in pty.readUntil(marker, timeoutMs = 15_000, mirror = false): f else: ""
 
 proc specFor*(base: ReplSpec; name: string; dir = ""): ReplSpec =
@@ -1244,6 +1254,18 @@ proc cleanOverstrike(s: string): string =
     if i + 1 < s.len and s[i + 1] == '\b': i += 2
     else: result.add s[i]; inc i
 
+var gQuietQueries: seq[tuple[job: RunJob; apply: proc(app: var App; output: string)]]
+  ## objects / help queries on a remote session: queued as quiet runs, so a
+  ## slow host never holds the editor; `pollJobs` applies each as it finishes.
+
+proc quietQuery(app: var App; s: Session; code: string;
+                apply: proc(app: var App; output: string)) =
+  for q in gQuietQueries:                 # one at a time per session
+    if s.job == q.job or s.queue.anyIt(it == q.job): return
+  gQuietQueries.add (s.submit(code, quiet = true), apply)
+
+proc isRemote(s: Session): bool = s.spec.stage != nil or s.spec.stageSend != nil
+
 proc refreshObjects*(app: var App) =
   ## Fill the Objects pane with the objects of the current language's
   ## session (by default R's `default` session): names, classes, sizes.
@@ -1256,9 +1278,13 @@ proc refreshObjects*(app: var App) =
                                       # output, or hit a REPL still logging in
     app.objects.setText("Objects [" & lang & "/" & app.curSession & "]\n(session busy)")
     return
+  let title = "Objects [" & lang & "/" & app.curSession & "]\n"
+  if s.isRemote:
+    quietQuery(app, s, gObjectsQuery[lang], proc(a: var App; outp: string) =
+      a.objects.setText(title & (if strutils.strip(outp).len > 0: outp else: "(none)")))
+    return
   let outp = s.runBlock(gObjectsQuery[lang], quiet = true)   # keep off the terminal
-  app.objects.setText("Objects [" & lang & "/" & app.curSession & "]\n" &
-                      (if strutils.strip(outp).len > 0: outp else: "(none)"))
+  app.objects.setText(title & (if strutils.strip(outp).len > 0: outp else: "(none)"))
 
 proc showHelp*(app: var App) =
   ## Look up the word at the cursor in the session's own help (R's `?`,
@@ -1272,6 +1298,12 @@ proc showHelp*(app: var App) =
   if s == nil: app.help.setText("(no session)"); return
   if s.busy or s.phase != spReady:
     app.help.setText("Help: " & w & "\n\n(session busy -- try again when the run finishes)"); return
+  if s.isRemote:
+    app.help.setText("Help: " & w & "\n\n(asking the host...)")
+    quietQuery(app, s, gHelpQuery[lang].replace("{word}", w), proc(a: var App; outp: string) =
+      a.help.setText("Help: " & w & "\n\n" & cleanOverstrike(outp)))
+    app.msg = "help: " & w
+    return
   let outp = cleanOverstrike(s.runBlock(gHelpQuery[lang].replace("{word}", w), quiet = true))
   app.help.setText("Help: " & w & "\n\n" & outp)
   app.msg = "help: " & w
@@ -2903,6 +2935,15 @@ proc toggleSrcEdit*(app: var App) =
   if app.srcEdit: refreshObjects(app)
   app.msg = "src-edit: " & (if app.srcEdit: "on" else: "off")
 
+var gStickyHeadings* = true  ## pin the org / Markdown headings above the top line
+registerOption("gStickyHeadings", gStickyHeadings)
+
+proc toggleStickyHeadings*(app: var App) =
+  ## Pin (or stop pinning) the headings the top of the view sits under.
+  gStickyHeadings = not gStickyHeadings
+  setState("stickyHeadings", $gStickyHeadings)   # remember across restarts
+  app.msg = "sticky headings: " & (if gStickyHeadings: "on" else: "off")
+
 proc toggleBufferTabs*(app: var App) =
   ## Show/hide a tab per open buffer in the top toolbar.
   gBufferTabs = not gBufferTabs
@@ -3285,11 +3326,57 @@ proc focusNext*(app: var App) =
 proc openTerminal*(app: var App; cmd: string; kind = tkShell; host = "";
                    label = "")   # forward decl (defined below)
 
+var
+  gMasterSeen: Table[string, tuple[up: bool; at: float]]  ## host -> last check
+  gMasterCheck: Table[string, tuple[p: Process; at: float]]  ## checks in flight
+  gSshCheckTimeout* = 1.5     ## seconds `ssh -O check` may take before it counts as down
+
+proc startMasterCheck(host: string): Process =
+  try:
+    startProcess("ssh", args = ["-O", "check", "-o", "ControlPath=" & sshControlPath(), host],
+                 options = {poUsePath, poStdErrToStdOut})
+  except OSError: nil
+
+proc endCheck(p: Process; done: bool): bool =
+  ## The answer of a finished check (true: the master is up); a check still
+  ## running when given up on is killed and counts as down.
+  if done: result = p.peekExitCode == 0
+  else:
+    try: (p.kill(); discard p.waitForExit(200)) except CatchableError: discard
+  p.close()
+
 proc sshMasterUp(host: string): bool =
-  ## Is there a live, authenticated ssh master connection to `host`?
-  let (_, code) = runCmd("ssh -O check -o ControlPath=" &   # (stderr is captured)
-    quoteShell(sshControlPath()) & " " & quoteShell(host))
-  code == 0
+  ## Is there a live, authenticated ssh master connection to `host`? Answered
+  ## from a check at most 3 s old, else checked now -- for at most
+  ## gSshCheckTimeout: a master stuck on a dead link can leave `ssh -O check`
+  ## waiting on it, and that wait used to freeze the editor.
+  let seen = gMasterSeen.getOrDefault(host, (false, 0.0))
+  if epochTime() - seen.at < 3.0: return seen.up
+  let p = startMasterCheck(host)
+  if p == nil: return false
+  let t0 = epochTime()
+  while p.peekExitCode == -1 and epochTime() - t0 < gSshCheckTimeout: os.sleep 5
+  result = endCheck(p, p.peekExitCode != -1)
+  gMasterSeen[host] = (result, epochTime())
+
+proc sshMasterUpForTest*(host: string): bool = sshMasterUp(host)
+  ## (exported for test_remote_nonblocking)
+
+proc masterUpAsync(host: string): int =
+  ## The watch loop's check, never waiting: 1 up, 0 down, -1 not known yet
+  ## (a check is running; ask again on a later tick).
+  if gMasterCheck.hasKey(host):
+    let c = gMasterCheck[host]
+    let done = c.p.peekExitCode != -1
+    if not done and epochTime() - c.at < 5.0: return -1
+    gMasterCheck.del host
+    let up = endCheck(c.p, done)
+    gMasterSeen[host] = (up, epochTime())
+    return ord(up)
+  let p = startMasterCheck(host)
+  if p == nil: return 0
+  gMasterCheck[host] = (p, epochTime())
+  -1
 
 proc noteSshFailure*(host: string; blocked: bool) =
   var st = gSshRetry.mgetOrPut(host, SshHostState())
@@ -3414,10 +3501,12 @@ proc pollSshWatch*(app: var App) =
   ## (the user logged in, or the network came back) and reattach; otherwise run
   ## the next backoff-gated probe. A pre-banner close (fail2ban) blocks the
   ## host -- no more probes until an explicit remote-login.
-  if epochTime() < gSshNextWatch: return
-  gSshNextWatch = epochTime() + 5.0
+  if epochTime() < gSshNextWatch and gMasterCheck.len == 0: return
+  if gMasterCheck.len == 0: gSshNextWatch = epochTime() + 5.0
   for host in toSeq(gSshWatch):
-    if sshMasterUp(host):
+    let up = masterUpAsync(host)
+    if up < 0: continue                  # its check is still running
+    if up == 1:
       gSshWatch.excl host
       gSshRetry.del host
       discard reattachHostSessions(app, host)
@@ -3506,6 +3595,16 @@ proc pollJobs*(app: var App): bool =
         gSshWatch.incl host              # the link dropped mid-run: auto-reconnect
   pollSshWatch(app)                       # master-up probes + auto-reattach
   if done.len == 0: return maybeReturnTab(app)
+  var userRuns = false
+  for j in done:
+    var quiet = false
+    for i in countdown(gQuietQueries.high, 0):
+      if gQuietQueries[i].job == j:
+        let apply = gQuietQueries[i].apply
+        gQuietQueries.delete(i)
+        apply(app, j.output)
+        quiet = true
+    if not quiet: userRuns = true
   for j in done:
     for i in 0 ..< app.jobs.len:
       if app.jobs[i].job == j and not app.jobs[i].applied:
@@ -3521,7 +3620,7 @@ proc pollJobs*(app: var App): bool =
     keep.insert(app.jobs[i], 0)
   app.jobs = keep
   let cs = currentSession(app)
-  if cs != nil and not cs.busy: refreshObjects(app)
+  if userRuns and cs != nil and not cs.busy: refreshObjects(app)   # not after its own query
   discard maybeReturnTab(app)
   true
 
@@ -4589,6 +4688,7 @@ proc registerBuiltins*() =
   defcommand("ghost-accept", "Accept the inline (ghost-text) completion", ghostAccept)
   defcommand("ghost-dismiss", "Dismiss the inline (ghost-text) completion", ghostDismiss)
   defcommand("toggle-src-edit", "Toggle objects/help (src-edit)", toggleSrcEdit)
+  defcommand("toggle-sticky-headings", "Pin the headings above the top line of the view", toggleStickyHeadings)
   defcommand("toggle-buffer-tabs", "Show/hide buffer tabs in the toolbar", toggleBufferTabs)
   defcommand("toggle-header-bar", "Window: header bar or the system title bar (next start)", toggleHeaderBar)
   defcommand("toggle-toolbar", "Show/hide the top bar (icons, tabs, menu) for a minimal window", toggleToolbar)

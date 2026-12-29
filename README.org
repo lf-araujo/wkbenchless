@@ -41,6 +41,10 @@ sessions or terminals*.
   faces, ~#+caption~ a touch larger, and ~[[target][label]]~ links show just the
   label. Click (or ~C-c C-o~) follows a link — ~[[file:…]]~ to a text/source
   file opens it in the editor, URLs and other files hand off to the system.
+- *Sticky headings*: scrolled into a long section of an org or Markdown file,
+  the headings it sits under stay pinned at the top (~* Methods~ › ~** Models~),
+  up to three, outermost first. Click one to jump to it; ~M-x
+  toggle-sticky-headings~ turns them off (remembered across restarts).
 - *Inline figures*: whole-line image links render right in the buffer, Emacs
   org-mode style — ~[[file:fig.png]]~ or ~![](fig.png)~. Shown at the image's
   own dimensions by default; size a figure with a preceding ~#+ATTR_ORG: :width
@@ -89,6 +93,12 @@ nimble run          # build + run
 nim c -d:release -o:wkbenchless src/wkbenchless.nim
 ./wkbenchless file.org
 #+end_src
+
+~wkbenchless --screenshot out.png [--screenshot-delay MS] [file]~ starts, draws
+the window, saves it as a PNG and quits (the delay, 1500 ms by default, lets the
+config load first). It reads the editor's own frame back, so it works where the
+desktop keeps screenshot tools out. GPU driver only; ~wkbenchless ctl screenshot
+out.png~ does the same for a running editor.
 
 Prebuilt binaries for Linux/macOS are attached to each
 [[https://github.com/lf-araujo/wkbenchless/releases][GitHub release]].
@@ -243,6 +253,7 @@ wkbenchless ctl goto 40                         # move the cursor
 wkbenchless ctl run-block 16                    # run the src block at line 16 (writes #+RESULTS)
 wkbenchless ctl diff old.txt new.txt "changes"  # show a side-by-side diff
 wkbenchless ctl command <name>                  # run any M-x command (echoes its status line)
+wkbenchless ctl screenshot shot.png             # save the editor's window as a PNG (GPU driver)
 wkbenchless ctl bib maes 2022                   # search BibTeX -> "key — Author (year). Title"
 wkbenchless ctl cite-context <key>              # (wkb-references) a citation: your notes + prose + paper
 wkbenchless ctl zotero-search <query>           # (wkb-references) search the whole Zotero library

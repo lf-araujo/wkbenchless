@@ -260,6 +260,22 @@ proc scaled*(layout: ScreenLayout; value: int): int =
   value * layout.uiScale div 100
 
 proc refresh*() = windowRelays.refresh()
+
+# Screenshots. A driver that can read its own frame back sets `screenshotRelay`;
+# the request is answered while the next frame is drawn, and `screenshotResult`
+# then says how it went ("ok: <path>" or "error: ..."). The app's own frame,
+# not the desktop's: it works where the compositor keeps other programs out.
+var screenshotRelay*: proc (path: string) {.nimcall.}
+var screenshotResult*: string
+
+proc canScreenshot*(): bool = screenshotRelay != nil
+
+proc requestScreenshot*(path: string): bool =
+  ## Save the next frame drawn as a PNG at `path`; false when the driver can't.
+  if screenshotRelay == nil: return false
+  screenshotResult = ""
+  screenshotRelay(path)
+  true
 proc saveState*() = windowRelays.saveState()
 proc restoreState*() = windowRelays.restoreState()
 proc setClipRect*(r: Rect) = windowRelays.setClipRect(r)

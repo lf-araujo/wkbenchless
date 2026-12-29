@@ -64,6 +64,112 @@ proc rNextToken(g: var GeneralTokenizer) =
   g.length = pos - g.pos
   g.pos = pos
 
+const bashKeywords = ["if", "then", "elif", "else", "fi", "case", "esac", "for",
+  "select", "while", "until", "do", "done", "in", "function", "time", "return",
+  "local", "export", "declare", "readonly", "unset", "shift", "exit", "source",
+  "alias", "break", "continue", "set", "trap", "eval", "exec", "true", "false"]
+
+proc bashVariable(g: var GeneralTokenizer; pos: var int) =
+  ## `$name`, `${...}`, `$1`, `$?`, `$@`... starting at the `$`.
+  inc pos
+  case g.buf[pos]
+  of '{':
+    while pos < g.buf.len and g.buf[pos] notin {'}', '\L'}: inc pos
+    if g.buf[pos] == '}': inc pos
+  of 'a'..'z', 'A'..'Z', '_':
+    while g.buf[pos] in {'a'..'z', 'A'..'Z', '0'..'9', '_'}: inc pos
+  of '0'..'9', '?', '@', '*', '#', '$', '!', '-': inc pos
+  else: discard
+
+proc bashNextToken(g: var GeneralTokenizer) =
+  ## Shell scripts and org `sh` / `bash` blocks: # comments (only where a word
+  ## starts), '...' strings that may span lines, "..." strings with their
+  ## $variables picked out, $var / ${...} / $1, keywords.
+  var pos = g.pos
+  g.start = g.pos
+  if g.state == TokenClass.CharLit:               # inside '...': no escapes
+    g.kind = TokenClass.StringLit
+    while pos < g.buf.len and g.buf[pos] != '\'': inc pos
+    if pos < g.buf.len: inc pos
+    g.state = TokenClass.None
+  elif g.state == TokenClass.StringLit:           # inside "..."
+    g.kind = TokenClass.StringLit
+    if g.buf[pos] == '$' and g.buf[pos + 1] in {'a'..'z', 'A'..'Z', '_', '{', '0'..'9', '?', '@'}:
+      g.kind = TokenClass.Preprocessor
+      bashVariable(g, pos)
+    else:
+      while pos < g.buf.len:
+        case g.buf[pos]
+        of '\\': pos += 2
+        of '"': inc pos; g.state = TokenClass.None; break
+        of '$':
+          if g.buf[pos + 1] in {'a'..'z', 'A'..'Z', '_', '{', '0'..'9', '?', '@'}: break
+          inc pos
+        else: inc pos
+      pos = min(pos, g.buf.len)
+  else:
+    let wordStart = pos == 0 or g.buf[pos - 1] in {' ', '\t', '\L', ';', '(', '|', '&'}
+    case g.buf[pos]
+    of ' ', '\x09'..'\x0D':
+      g.kind = TokenClass.Whitespace
+      while pos < g.buf.len and g.buf[pos] in {' ', '\x09'..'\x0D'}: inc(pos)
+    of '#':
+      if wordStart:
+        g.kind = TokenClass.Comment
+        while g.buf[pos] != '\L': inc(pos)
+      else:
+        inc pos; g.kind = TokenClass.None
+    of '\'':
+      inc pos; g.kind = TokenClass.StringLit
+      while pos < g.buf.len and g.buf[pos] != '\'': inc pos
+      if pos < g.buf.len: inc pos
+      else: g.state = TokenClass.CharLit
+      # a quote left open at the end of the text carries on (multi-line awk/sed)
+    of '"':
+      inc pos; g.kind = TokenClass.StringLit
+      while pos < g.buf.len:
+        case g.buf[pos]
+        of '\\': pos += 2
+        of '"': inc pos; break
+        of '$':
+          if g.buf[pos + 1] in {'a'..'z', 'A'..'Z', '_', '{', '0'..'9', '?', '@'}:
+            g.state = TokenClass.StringLit; break   # the variable, then the rest
+          inc pos
+        else: inc pos
+      pos = min(pos, g.buf.len)
+    of '$':
+      if g.buf[pos + 1] == '(':
+        pos += 2; g.kind = TokenClass.Punctuation
+      else:
+        g.kind = TokenClass.Preprocessor
+        bashVariable(g, pos)
+        if pos == g.pos + 1: g.kind = TokenClass.Operator
+    of 'a'..'z', 'A'..'Z', '_', '\x80'..'\xFF':
+      var id = ""
+      while g.buf[pos] in {'a'..'z', 'A'..'Z', '0'..'9', '_', '-', '\x80'..'\xFF'}:
+        add(id, g.buf[pos]); inc(pos)
+      g.kind = TokenClass.Identifier
+      if wordStart:
+        for kw in bashKeywords:
+          if kw == id: g.kind = TokenClass.Keyword; break
+      if g.kind == TokenClass.Identifier and g.buf[pos] == '=':
+        g.kind = TokenClass.Key                     # an assignment: x=1
+    of '0'..'9':
+      g.kind = TokenClass.DecNumber
+      while g.buf[pos] in {'0'..'9'}: inc(pos)
+    of '(', ')', '[', ']', '{', '}', ';':
+      inc(pos); g.kind = TokenClass.Punctuation
+    else:
+      if g.buf[pos] in OpChars:
+        g.kind = TokenClass.Operator
+        while g.buf[pos] in OpChars: inc(pos)
+      else:
+        if pos < g.buf.len: inc(pos)
+        g.kind = TokenClass.None
+  if pos <= g.pos and g.pos < g.buf.len: pos = g.pos + 1   # always move on
+  g.length = pos - g.pos
+  g.pos = pos
+
 proc orgNextToken(g: var GeneralTokenizer) =
   ## Line-oriented: #+directives, * headings, # and : lines get their own
   ## color; everything else is prose. Each line classifies itself, so it needs

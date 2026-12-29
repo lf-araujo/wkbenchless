@@ -111,6 +111,10 @@ var
   onEdge = false              ## the pointer is on a resize edge (cursor ours)
   appCursor = curDefault      ## the cursor the app last asked for
 
+var shotPath = ""             ## save the next frame here (requestScreenshot)
+
+proc figRequestScreenshot(path: string) = shotPath = path
+
 const WindowCornerRadius = 12.0'f32   ## libadwaita's window radius, in px
 const ShadowSize = 28       ## px around a frameless window for its shadow
 const ShadowGrab = 10       ## of that, next to the window: grabs to resize
@@ -445,6 +449,18 @@ proc renderQueuedOps() =
   if rounded: ctx.popRectMask()
   ctx.restoreTransform()
   ctx.endFrame()
+  if shotPath.len > 0:
+    # Read the frame back before it is presented (GL draws to the back buffer
+    # until the swap), without the shadow margin around the window.
+    let path = shotPath
+    shotPath = ""
+    try:
+      let img = renderer.takeOneFrameScreenshot(
+        rect(scaled(m), scaled(m), cw, ch))
+      img.writeFile(path)
+      screenshotResult = "ok: " & path & " (" & $img.width & "x" & $img.height & ")"
+    except CatchableError as err:
+      screenshotResult = "error: " & err.msg
   renderer.endFrame()
   drawOps.setLen(0)
 
@@ -1070,6 +1086,7 @@ proc figShutdown() =
   presentationPending = false
 
 proc initFigDrawSiwinDriver*() =
+  screenshotRelay = figRequestScreenshot
   windowRelays = WindowRelays(
     createWindow: figCreateWindow,
     getWindowLayout: figGetWindowLayout,

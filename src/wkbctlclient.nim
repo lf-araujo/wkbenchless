@@ -4,7 +4,7 @@
 ## Reads <cache>/wkbenchless/control.port ("port\ntoken"), connects, and sends
 ## "token\n<request>"; the token authenticates to the running editor.
 
-import std/[net, os, strutils, nativesockets, json]
+import std/[net, os, strutils, nativesockets, json, times]
 import checksums/md5          # std/md5 is deprecated (moves out of stdlib)
 
 when defined(windows):
@@ -56,7 +56,7 @@ proc buildRequest(args: seq[string]; req: var string): string =
     return "usage: ctl [--file PATH] buffer|buffers|blocks|command <name>|open-terminal <cmd...>|eval [lang] [session]|\n" &
            "           set-buffer|insert <line>|replace <from> <to>|goto <line>|\n" &
            "           run-block [line|name]|restart-session [lang [name]]|run-all|diff <old> <new> [title]|bib <query>\n" &
-           "           cite-goto <key>|open <path>|where|selection\n" &
+           "           cite-goto <key>|open <path>|where|selection|screenshot <png>\n" &
            "           jobs|status <id>|wait <id>...|interrupt <id>|tabs\n" &
            "           run-block [line] [--deps] [--force]|run-stale|infer-deps\n" &
            "           symbols|find-symbol <q>|references|def|type-def (nimsuggest)\n" &
@@ -137,6 +137,9 @@ proc buildRequest(args: seq[string]; req: var string): string =
     req = "open\t" & args[1]
   of "where", "selection":
     req = args[0]
+  of "screenshot":                      # the editor's window, as the next frame draws it
+    if args.len < 2: return "ctl screenshot <path.png>"
+    req = "screenshot\t" & absolutePath(args[1])
   of "diff":
     if args.len < 3: return "ctl diff <oldfile> <newfile> [title]"
     let title = if args.len > 3: args[3] else: extractFilename(args[2])
@@ -307,6 +310,17 @@ proc ctlClient*(args: seq[string]): int =
                  "job " & $r.id & " " & r.label & " (" & r.state & ", " & r.secs & ")\n" &
                  errorLines(r.output)
       resp.add args[0] & ": " & $okCount & " ok, " & $errCount & " with errors\n"
+  if args[0] == "screenshot" and resp.startsWith("queued: "):
+    # Written while the next frame draws: wait for the file to be (re)made.
+    let path = resp["queued: ".len .. ^1].strip
+    let start = getTime()
+    resp = "error: no screenshot after 5 s (is the window showing?)"
+    for _ in 1 .. 100:
+      sleep 50
+      if fileExists(path) and getLastModificationTime(path) >= start - initDuration(seconds = 1):
+        sleep 50                        # let the writer finish
+        resp = "ok: " & path
+        break
   stdout.write(resp)
   if resp.len > 0 and resp[^1] != '\n': stdout.write("\n")
   return 0

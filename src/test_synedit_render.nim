@@ -203,6 +203,88 @@ block org_modern_glyphs:
   check "a source block keeps its markup",
     "#+begin_src r- not a list* x#+end_src" in joined(r)
 
+block sticky_headings:
+  # The headings the top line sits under stay pinned over the first rows,
+  # outermost first; a click on one goes there.
+  var text = "#+title: T\n* Intro\n"
+  for i in 0 ..< 5: text.add "intro " & $i & "\n"
+  text.add "* Methods\n** Sample\nsample\n** Models\n*** Cholesky\n"
+  for i in 0 ..< 60: text.add "body " & $i & "\n"
+  let area = rect(0, 0, 400, 600)
+  proc frame(s: var SynEdit; cursor = false): seq[Run] =
+    runs.setLen 0
+    render(s, area, cursor)
+    runs
+  var s = createSynEdit(Font(1))
+  s.bigFont = Font(2)
+  s.lang = langOrg
+  s.setText(text)
+  s.stickyHeadings = true
+  render(s, area, false)
+  let bodyTop = s.getLineCount() - 40            # "body 21": deep in Cholesky
+  s.scrollTo(bodyTop)
+  var r = s.frame()
+  proc yOf(r: seq[Run]; needle: string): int =
+    result = -1
+    for x in r:
+      if needle in x.text: return x.y
+  let (ym, yd, yc) = (r.yOf("Methods"), r.yOf("Models"), r.yOf("Cholesky"))
+  check "the path is pinned, outermost first",
+    ym >= 0 and ym < yd and yd < yc and yc < 100
+  check "a sibling section that closed is not in the path", r.yOf("Sample") < 0
+  check "the first section is not in the path", "Intro" notin joined(r)
+  s.stickyHeadings = false
+  check "off: nothing pinned", "Methods" notin joined(s.frame())
+  s.stickyHeadings = true
+  # The caret on the top row: the headings would cover it, so they stand aside.
+  s.gotoLine(bodyTop + 1, 0)
+  s.scrollTo(bodyTop)
+  r = s.frame(cursor = true)
+  check "a caret under the overlay is not covered", "Methods" notin joined(r)
+  # A click on the pinned "Models" row: caret to that heading, heading on top.
+  s.gotoLine(s.getLineCount() - 2, 0)
+  s.scrollTo(bodyTop)
+  r = s.frame(cursor = true)
+  var modelsY = -1
+  for x in r:
+    if "Models" in x.text: modelsY = x.y
+  check "Models is pinned before the click", modelsY >= 0
+  if modelsY >= 0:
+    discard s.draw(Event(kind: MouseDownEvent, x: 100, y: modelsY + 2, clicks: 1,
+                         button: LeftButton), area, focused = true)
+    check "a click on a pinned heading goes to it",
+      s.getLineText(s.currentLine) == "** Models"
+    check "and puts it at the top of the view", s.firstLine == s.currentLine
+
+block bash_tokenizer:
+  let area = rect(0, 0, 600, 600)
+  const sh = "#!/bin/sh\n# note\nfor f in *.R; do\n  n=$((n + 1)) # count\n" &
+             "  echo \"file $f and ${HOME}\" 'lit $x'\ndone\nurl=a#b\nawk '{\n print $1\n}'\nafter=1\n"
+  var s = createSynEdit(Font(1))
+  s.lang = fileExtToLanguage(".sh")
+  s.setText(sh)
+  render(s, area, false)
+  check "sh: a comment line", s.styleAt("note", sh) == TokenClass.Comment
+  check "sh: keywords", s.styleAt("for", sh) == TokenClass.Keyword and
+    s.styleAt("done", sh) == TokenClass.Keyword
+  check "sh: a trailing comment", s.styleAt("count", sh) == TokenClass.Comment
+  check "sh: # inside a word is not a comment", s.styleAt("b\n", sh) != TokenClass.Comment
+  check "sh: a double-quoted string", s.styleAt("file", sh) == TokenClass.StringLit
+  check "sh: its $variables stand out", s.styleAt("$f", sh) == TokenClass.Preprocessor and
+    s.styleAt("${HOME}", sh) == TokenClass.Preprocessor
+  check "sh: the string goes on after one", s.styleAt(" and", sh) == TokenClass.StringLit
+  check "sh: single quotes are literal", s.styleAt("$x", sh) == TokenClass.StringLit
+  check "sh: an assignment", s.styleAt("n=", sh) == TokenClass.Key
+  check "sh: a '...' string spans lines", s.styleAt("print", sh) == TokenClass.StringLit
+  check "sh: and ends", s.styleAt("after", sh) == TokenClass.Key
+  const org = "#+begin_src sh\nfor x in a; do echo \"$x\"; done\n#+end_src\n"
+  var o = createSynEdit(Font(1))
+  o.lang = langOrg
+  o.setText(org)
+  render(o, area, false)
+  check "an org sh block is colored as shell", o.styleAt("for", org) == TokenClass.Keyword and
+    o.styleAt("$x", org) == TokenClass.Preprocessor
+
 if fails > 0:
   echo "test_synedit_render: ", fails, " FAILED"
   quit(1)

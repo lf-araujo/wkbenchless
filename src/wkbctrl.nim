@@ -19,6 +19,7 @@
 import std/[sequtils, strutils, tables, sets, net, nativesockets, os, random, times]
 when defined(posix): import std/posix
 import wkbcore
+import uirelays                 # requestScreenshot
 
 type ControlServer* = object
   listener*: Socket        ## nil when not started
@@ -379,6 +380,13 @@ proc handleImpl(app: var App; req: string): string =
     result = (if app.filePath.len > 0: app.filePath else: "*scratch*") &
              ":" & $(app.ed.currentLine + 1) & ":" & $(col + 1) &
              " (" & $app.ed.getLineCount() & " lines)"
+  of "screenshot":                         # screenshot\t<abs path>: the next frame as a PNG
+    if parts.len < 2 or parts[1].len == 0: return "(usage: screenshot <path.png>)"
+    if not requestScreenshot(parts[1]):
+      return "error: this driver can't save screenshots (the GPU driver can)"
+    app.shotPending = true
+    app.redraw = true
+    result = "queued: " & parts[1]
   of "selection":                          # current selection text (empty if none)
     let sel = app.ed.getSelectedText()
     result = if sel.len > 0: sel else: "(no selection)"

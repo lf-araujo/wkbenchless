@@ -74,10 +74,38 @@ proc takeMessage(c: LspClient): JsonNode =
   try: parseJson(body)
   except CatchableError: newJObject()    # a garbled message: skipped, not fatal
 
+proc answerServer(c: LspClient; m: JsonNode): bool =
+  ## A request from the server (it has both "method" and "id") must be
+  ## answered, or a server that waits for the answer stalls -- nimlangserver
+  ## asks for its configuration, R's languageserver registers capabilities,
+  ## many create progress tokens. True when `m` was one (and is answered).
+  if m.kind != JObject or m{"method"} == nil or m{"id"} == nil or
+     m{"id"}.kind == JNull:
+    return false
+  var res = newJNull()
+  case m{"method"}.getStr
+  of "workspace/configuration":            # one (empty) setting per item asked
+    res = newJArray()
+    for _ in m{"params"}{"items"}.getElems: res.add newJNull()
+  of "workspace/applyEdit":                # not applied behind the user's back
+    res = %*{"applied": false}
+  of "workspace/workspaceFolders":
+    res = newJNull()
+  else: discard                            # registerCapability, workDoneProgress/create, ...
+  c.send(%*{"jsonrpc": "2.0", "id": m["id"], "result": res})
+  true
+
+proc nextMessage(c: LspClient): JsonNode =
+  ## The next whole message that is not a server request (those are answered
+  ## here), or nil when none has all arrived yet.
+  while true:
+    let m = c.takeMessage()
+    if m == nil or not c.answerServer(m): return m
+
 proc readMessage(c: LspClient): JsonNode =
   ## The next whole message, waiting for it; nil when the server has closed.
   while true:
-    let m = c.takeMessage()
+    let m = c.nextMessage()
     if m != nil: return m
     if not c.fill(wait = true): return nil
 
@@ -118,7 +146,7 @@ proc poll*(c: LspClient): seq[JsonNode] =
     let before = c.rbuf.len
     if not c.fill(wait = false) or c.rbuf.len == before: break
   while true:
-    let m = c.takeMessage()
+    let m = c.nextMessage()
     if m == nil: break
     if c.initId > 0 and m{"id"} != nil and m{"id"}.kind == JInt and m{"id"}.getInt == c.initId:
       c.initId = 0                      # startLspAsync's handshake, completed here
@@ -128,7 +156,60 @@ proc poll*(c: LspClient): seq[JsonNode] =
     else:
       result.add m
 
-proc uriOf*(path: string): string = "file://" & path
+proc uriOf*(path: string): string =
+  ## A file URI, percent-encoded: a path with spaces or `#` ("OneDrive - X")
+  ## is not a valid URI as it stands, and servers reject or misread it.
+  var p = path.replace('\\', '/')
+  when defined(windows):
+    if p.len >= 2 and p[1] == ':': p = "/" & p   # file:///C:/...
+  result = "file://"
+  for ch in p:
+    if ch in {'A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.', '~', '/'}: result.add ch
+    elif ch == ':' and defined(windows) and result.len == 9: result.add ch
+    else: result.add '%' & toHex(ord(ch), 2)
+
+proc pathOfUri*(uri: string): string =
+  ## The file path a file URI names, every %XX decoded.
+  var u = uri
+  if u.startsWith("file://"): u = u[7 .. ^1]
+  when defined(windows):
+    if u.len >= 3 and u[0] == '/' and u[2] == ':': u = u[1 .. ^1]
+  var i = 0
+  while i < u.len:
+    if u[i] == '%' and i + 2 < u.len:
+      try:
+        result.add chr(parseHexInt(u[i + 1 .. i + 2]))
+        i += 3
+        continue
+      except ValueError: discard
+    result.add u[i]
+    inc i
+
+proc utf16Col*(line: string; byteCol: int): int =
+  ## LSP's `character`: UTF-16 code units before byte `byteCol` of `line`
+  ## (servers count that way unless told otherwise; an accented name is one
+  ## unit, an emoji two -- never its UTF-8 byte count).
+  var i = 0
+  let stop = min(byteCol, line.len)
+  while i < stop:
+    let b = ord(line[i])
+    if b < 0x80: inc i
+    elif b < 0xE0: i += 2
+    elif b < 0xF0: i += 3
+    else: (i += 4; inc result)            # outside the BMP: a surrogate pair
+    inc result
+
+proc byteCol*(line: string; utf16: int): int =
+  ## The byte offset in `line` of LSP character `utf16` (see utf16Col).
+  var units = 0
+  while result < line.len and units < utf16:
+    let b = ord(line[result])
+    if b < 0x80: inc result
+    elif b < 0xE0: result += 2
+    elif b < 0xF0: result += 3
+    else: (result += 4; inc units)
+    inc units
+  result = min(result, line.len)
 
 proc spawnServer(command: string): Process =
   ## Start the server: through /bin/sh on POSIX (so a snap, whose /snap/bin
@@ -153,9 +234,17 @@ proc initParams(rootUri: string; initOptions: JsonNode): JsonNode =
   result = %*{
     "processId": getCurrentProcessId(),
     "rootUri": rootUri,
-    "capabilities": {"textDocument": {
-      "synchronization": {"didSave": true},
-      "completion": {"completionItem": {"snippetSupport": false}}}}}
+    "capabilities": {
+      "textDocument": {
+        "synchronization": {"didSave": true},
+        "completion": {"completionItem": {"snippetSupport": false}},
+        "hover": {"contentFormat": ["plaintext", "markdown"]},
+        "definition": {"linkSupport": true},
+        "references": {},
+        "formatting": {},
+        "publishDiagnostics": {"relatedInformation": false}},
+      "workspace": {"configuration": true, "applyEdit": false},
+      "window": {"showMessage": {}}}}
   if initOptions != nil: result["initializationOptions"] = initOptions
 
 proc startLspAsync*(command, rootUri: string; initOptions: JsonNode = nil): LspClient =

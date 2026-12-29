@@ -72,7 +72,7 @@ type
   SourceLanguage* = enum
     langNone, langNim, langCpp, langCsharp, langC, langJava, langJs,
     langXml, langHtml, langConsole, langPython, langRust, langMarkdown,
-    langR, langOrg          ## added for wkbenchless
+    langR, langOrg, langBash   ## added for wkbenchless
 
   RenderFlag* = enum
     rfInlineImages,     ## Render whole-line image links inline: Markdown
@@ -105,7 +105,8 @@ const
     langRust: {'(', '[', '{'},
     langMarkdown: {},
     langR: {'(', '[', '{'},
-    langOrg: {}]
+    langOrg: {},
+    langBash: {'(', '{'}]
 
 proc fileExtToLanguage*(ext: string): SourceLanguage =
   case ext
@@ -122,6 +123,7 @@ proc fileExtToLanguage*(ext: string): SourceLanguage =
   of ".md", ".markdown", ".rmd", ".Rmd", ".RMD": langMarkdown
   of ".r", ".R": langR
   of ".org": langOrg
+  of ".sh", ".bash", ".zsh", ".ksh": langBash
   else: langNone
 
 # ---------------------------------------------------------------------------
@@ -286,6 +288,11 @@ type
     flags*: set[RenderFlag]
     showLineNumbers*: bool
     readingMargin*: int             ## px side margin for prose lines; code blocks & tables stay full width
+    stickyHeadings*: bool           ## pin the headings enclosing the top line (org / Markdown)
+    stickyKey: tuple[top, version: int]  ## what `stickyPath` was worked out for
+    stickyPath: seq[int]            ## line starts of those headings, outermost first
+    stickyArea: Rect                ## where they were last drawn, and their rows,
+    stickyRows: seq[tuple[y, h, pos: int]]  ## so a click on one goes to it
     cursorVisible: bool
     lastBlinkTick: int
     cursorDim: tuple[x, y, h: int]
@@ -1086,6 +1093,7 @@ proc getNextToken(g: var GeneralTokenizer; lang: SourceLanguage) =
   of langRust: rustNextToken(g)
   of langR: rNextToken(g)
   of langOrg: orgNextToken(g)
+  of langBash: bashNextToken(g)
   of langXml, langHtml:
     g.start = g.pos
     if g.pos < g.buf.len: inc g.pos
@@ -1111,6 +1119,7 @@ proc strToLanguage*(s: string): SourceLanguage =
   of "html", "htm": langHtml
   of "md", "markdown": langMarkdown
   of "r", "rscript": langR
+  of "sh", "bash", "shell", "zsh", "ksh": langBash
   else: langNone
 
 proc styleMarkdownLink(s: var SynEdit; lineEnd: int; i: var int): bool =
@@ -3691,6 +3700,7 @@ proc renderPass(s: var SynEdit; area: Rect; showCursor: bool) =
     s.mouseX = max(s.mouseX, dim.x)
     s.mouseY = max(s.mouseY, dim.y)
 
+  s.clickStickyHeading(area)
   s.syncFirstLine()
   var renderLine = s.firstLine
   var i = s.firstLineOffset.int
@@ -3838,6 +3848,7 @@ proc renderPass(s: var SynEdit; area: Rect; showCursor: bool) =
                     else: s.theme.scrollBarColor
     fillRect(finalGrip, gripColor)
 
+  s.drawStickyHeadings(area, edgeX, baseX, fullEndX, py)
   s.drawGhostText(endX)
 
   restoreState()
