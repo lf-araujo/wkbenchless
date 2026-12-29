@@ -3891,6 +3891,14 @@ proc render*(s: var SynEdit; area: Rect; showCursor: bool) =
     s.renderPass(area, showCursor)
     return
   if s.firstLine >= s.currentLine: return
+  if s.span > 0 and s.currentLine - s.firstLine >= s.span:
+    # More than a screen below -- vim's G, a search hit far down. Walking one
+    # line at a time is capped at a screenful, which then gave up and put the
+    # view back: jump to the screen that ends on the caret's line, and let the
+    # walk below settle the wrapped rows.
+    s.setFirstLine(s.currentLine.int - s.span + 1)
+    s.renderPass(area, showCursor)
+    if s.cursorDim.h > 0: return
   let oldFirst = s.firstLine
   let oldOffset = s.firstLineOffset
   # The caret's own line at the top of the view is as far as scrolling down

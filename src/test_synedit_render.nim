@@ -285,6 +285,25 @@ block bash_tokenizer:
   check "an org sh block is colored as shell", o.styleAt("for", org) == TokenClass.Keyword and
     o.styleAt("$x", org) == TokenClass.Preprocessor
 
+block caret_far_below:
+  # vim's G from the top of a long buffer: the view follows the caret down
+  # (it used to walk one screen and then give up, leaving the view at the top).
+  var s = createSynEdit(Font(1))
+  s.lang = langNim
+  var text = ""
+  for i in 0 ..< 500: text.add "line " & $i & "\n"
+  s.setText(text)
+  let area = rect(0, 0, 400, 320)              # 20 rows of 16 px
+  render(s, area, true)
+  s.moveCaret(s.lineStart(499))
+  render(s, area, true)
+  check "caret far below: the view scrolls to it",
+    s.firstLine > 400 and s.firstLine <= 499
+  check "caret far below: the caret line is in the view", s.firstLine + 20 > 499
+  s.moveCaret(0)
+  render(s, area, true)
+  check "and back to the top", s.firstLine == 0
+
 if fails > 0:
   echo "test_synedit_render: ", fails, " FAILED"
   quit(1)
