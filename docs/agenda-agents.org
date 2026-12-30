@@ -140,7 +140,7 @@ properties or a log: it uses the defaults, and its log goes to
 
 * The 3code skill: =task-agenda-item.md=
 
-Built into the editor (=docs/3code/task-agenda-item.md=, read at compile
+Built into the editor (=src/task-agenda-item.md=, read at compile
 time) and sent in every packet; =~/.config/wkbenchless/task-agenda-item.md=
 replaces it if present. Short, imperative, no choices left open. Draft:
 
@@ -290,7 +290,7 @@ Phase 1 took in part of phases 2 and 3 on request ("delegate all"):
 | M-x =agenda-dispatch= (heading at point) | =src/wkbdispatch.nim=                  |
 | M-x =agenda-dispatch-all= (dry run, then again to queue) | =src/wkbdispatch.nim=  |
 | =wkbenchless delegate-report= / =dispatch-report= (job tails) | =src/wkbdelegate.nim= |
-| the 3code skill                          | =docs/3code/task-agenda-item.md=, built in and sent in the packet |
+| the 3code skill                          | =src/task-agenda-item.md=, built in and sent in the packet |
 | tests                                    | =src/test_delegate.nim=                |
 
 - *Sandbox* (decided 2026-12-11). 3code and Claude run inside =3code sandbox

@@ -3887,8 +3887,15 @@ proc resolveBuildDir(): string =
   ## so the caller's existing "no src -> fail" message still fires if all miss.
   if dirExists(getAppDir() / "src"): return getAppDir()
   # a nimble install: the binary sits in its package dir, with src/ flattened
-  # beside it (wkbenchless.nim, src/config.nims, wkbbuild.nims, vendor/)
-  if fileExists(getAppDir() / "wkbenchless.nim"): return getAppDir()
+  # beside it (wkbenchless.nim, src/config.nims, wkbbuild.nims, vendor/). A
+  # later `nimble install` makes a new package dir: rebuild from the newest,
+  # so M-x rebuild moves the running editor onto it (its own would rebuild
+  # the old source, sessions kept but nothing new).
+  if fileExists(getAppDir() / "wkbenchless.nim"):
+    if "/.nimble/pkgs" in getAppDir().replace('\\', '/'):
+      let newest = nimblePkgSourceDir()
+      if newest.len > 0: return newest
+    return getAppDir()
   const SourceRoot = currentSourcePath().parentDir.parentDir  # <repo>/src/.. = <repo>
   if dirExists(SourceRoot / ".git") and dirExists(SourceRoot / "src"):
     return SourceRoot

@@ -491,7 +491,7 @@ type DispatchItem* = object
   budget*: float                        ## the item's delegation dollars
 
 const
-  AgendaSkill* = staticRead("../docs/3code/task-agenda-item.md")
+  AgendaSkill* = staticRead("task-agenda-item.md")   # in src/: nimble installs only src/
     ## 3code's instructions for an item, sent in every packet: the agent's
     ## sandbox cannot read the home folder, where a skill file would live
   CacheDir* = ".agent-cache"   ## the run's XDG_CACHE_HOME, inside the worktree
