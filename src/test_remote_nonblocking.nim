@@ -3,8 +3,9 @@
 ## no server needed -- and checks the calls the host loop makes return at once.
 ##   nim c -r --hints:off src/test_remote_nonblocking.nim
 
-import std/[strutils, times, osproc, net, sets]
-from std/os import getTempDir, removeFile, fileExists, `/`, putEnv, delEnv
+import std/[strutils, times, net, sets, tables]
+from std/os import getTempDir, removeFile, fileExists, `/`, putEnv, delEnv, getEnv,
+  createDir, removeDir, setFilePermissions, FilePermission
 from std/os as stdos import nil
 template sleep(ms: int) = stdos.sleep(ms)
 import wkbcore
@@ -127,5 +128,29 @@ when not defined(windows):
     gSshWatch.excl "fakehost2"
     server.close(); removeFile(sock); delEnv("WKB_SSH_CONTROL_PATH")
     echo "hung ssh master: bounded check, cached, watch ticks never wait"
+
+# -- a reconnect probe to a host that takes long to answer --------------------
+when not defined(windows):
+  block:
+    let bin = getTempDir() / "wkb-fake-ssh"
+    createDir(bin)
+    writeFile(bin / "ssh", "#!/bin/sh\ncase \"$*\" in *\"-O check\"*) exit 255;; esac\nsleep 3\nexit 255\n")
+    setFilePermissions(bin / "ssh", {FilePermission.fpUserRead, fpUserWrite, fpUserExec})
+    let savedPath = getEnv("PATH")
+    putEnv("PATH", bin & ":" & savedPath)
+    gSshWatch.incl "slowhost"
+    var worst = 0.0
+    let t0 = epochTime()
+    while took(t0) < 8.0:               # long enough to check, probe and fail
+      let t = epochTime(); var app = App(); pollSshWatch(app); worst = max(worst, took(t))
+      if not gSshWatch.contains("slowhost") or
+         gSshRetry.getOrDefault("slowhost").lastFail > 0: break
+      sleep(20)
+    doAssert worst < 0.1, "a watch tick waited " & $worst & " s (the probe ran in the frame)"
+    doAssert gSshRetry.getOrDefault("slowhost").lastFail > 0, "the failed probe was noted"
+    gSshWatch.excl "slowhost"
+    putEnv("PATH", savedPath)
+    removeDir(bin)
+    echo "slow reconnect probe: runs in the background (worst tick ", worst, " s)"
 
 echo "remote nonblocking ok"

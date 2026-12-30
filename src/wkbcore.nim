@@ -555,6 +555,7 @@ var
   gSshRetry*: Table[string, SshHostState]
   gSshWatch*: HashSet[string] ## hosts with dead sessions: probe + auto-reattach
   gSshProbing*: Table[string, float]  ## host -> probe launch time (in flight)
+  gProbeProcs: seq[Process]          ## probe shells still to be reaped
   gSshNextWatch: float        ## rate limit for the watch poll
   gSessionRefusal*: string    ## why the last remote getSession refused (ctl eval)
   gSshPersistLogin* = "yes"   ## ControlPersist for the explicit remote-login master
@@ -3493,8 +3494,24 @@ proc launchSshProbe(host: string) =
   ssh.add " " & host & " true"
   let inner = "rm -f " & quoteShell(f) & ".code; " &
     ssh & " > " & quoteShell(f) & ".out 2>&1; echo $? > " & quoteShell(f) & ".code"
-  discard runCmd("sh -c " & quoteShell(inner) & " &")
+  # startProcess, not `runCmd(... &)`: osproc leaves its pipes open in the
+  # child (no close-on-exec), so a backgrounded ssh kept execCmdEx's output
+  # pipe open and the call waited for the whole connection attempt -- the
+  # frame loop froze for as long as an unreachable host took to time out.
+  try:
+    gProbeProcs.add startProcess("/bin/sh", args = ["-c", inner])
+  except OSError:
+    return
   gSshProbing[host] = epochTime()
+
+proc reapProbes() =
+  ## Close the probe shells that have exited (their result is in the file).
+  var i = 0
+  while i < gProbeProcs.len:
+    if gProbeProcs[i].peekExitCode != -1:
+      gProbeProcs[i].close()
+      gProbeProcs.del i
+    else: inc i
 
 proc pollSshWatch*(app: var App) =
   ## Rate-limited (5s): for every host with dead sessions, notice a live master
@@ -3503,6 +3520,7 @@ proc pollSshWatch*(app: var App) =
   ## host -- no more probes until an explicit remote-login.
   if epochTime() < gSshNextWatch and gMasterCheck.len == 0: return
   if gMasterCheck.len == 0: gSshNextWatch = epochTime() + 5.0
+  reapProbes()
   for host in toSeq(gSshWatch):
     let up = masterUpAsync(host)
     if up < 0: continue                  # its check is still running

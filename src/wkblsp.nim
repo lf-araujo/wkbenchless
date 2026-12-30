@@ -185,7 +185,7 @@ proc pathOfUri*(uri: string): string =
     result.add u[i]
     inc i
 
-proc utf16Col*(line: string; byteCol: int): int =
+func utf16Col*(line: string; byteCol: int): int =
   ## LSP's `character`: UTF-16 code units before byte `byteCol` of `line`
   ## (servers count that way unless told otherwise; an accented name is one
   ## unit, an emoji two -- never its UTF-8 byte count).
@@ -199,7 +199,7 @@ proc utf16Col*(line: string; byteCol: int): int =
     else: (i += 4; inc result)            # outside the BMP: a surrogate pair
     inc result
 
-proc byteCol*(line: string; utf16: int): int =
+func byteCol*(line: string; utf16: int): int =
   ## The byte offset in `line` of LSP character `utf16` (see utf16Col).
   var units = 0
   while result < line.len and units < utf16:
