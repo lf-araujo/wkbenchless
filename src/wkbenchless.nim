@@ -960,6 +960,9 @@ proc main() =
   var uiLineH = uiMetrics.lineHeight
   var uiBoldMetrics: FontMetrics                # the header bar's window title
   var uiBoldFont = openFont(facePath("Bold"), max(9, fontSize - 4), uiBoldMetrics)
+  var crumbMetrics: FontMetrics                 # the breadcrumb strip: smaller still
+  var crumbFont = openFont(fontPath, max(8, fontSize - 6), crumbMetrics)
+  var crumbLineH = crumbMetrics.lineHeight
   proc applyEmphasisFonts(ed: var SynEdit) =
     ed.setEmphasisFonts(boldFont, italicFont, boldItalicFont, captionFont)
 
@@ -1339,6 +1342,8 @@ proc main() =
       uiFont = openFont(fontPath, max(9, fontSize - 4), uiMetrics)
       uiLineH = uiMetrics.lineHeight
       uiBoldFont = openFont(facePath("Bold"), max(9, fontSize - 4), uiBoldMetrics)
+      crumbFont = openFont(fontPath, max(8, fontSize - 6), crumbMetrics)
+      crumbLineH = crumbMetrics.lineHeight
       lineH = metrics.lineHeight
       app.font = font; app.bigFont = bigFont
       app.ed.setFont(font)
@@ -1361,7 +1366,10 @@ proc main() =
     if menuActive: toolbarMenuOpen = false         # the menus are in the menu bar
     # The breadcrumb strip: a thin band of chrome under the header bar naming
     # the file and the headings the view is in (wkbcrumbs).
-    let crumbH = if gBreadcrumbs: uiLineH + 8 else: 0
+    # The strip shows only under a heading: at the top level of the file there
+    # is no path into it, and the status bar names the file instead.
+    let crumbH = if gBreadcrumbs and app.ed.headingPathAtTop().len > 0: crumbLineH + 6
+                 else: 0
     var cells = resolve(lay, screen.width, screen.height - toolbarH - crumbH, lineH)
     for _, c in cells.mpairs: c.y += toolbarH + crumbH   # panes below the bars
 
@@ -1963,9 +1971,12 @@ proc main() =
     crumbRects.setLen 0
     if crumbH > 0:
       let y0 = toolbarH
-      let barBg = app.theme.tabBarBg
+      # A shade darker than the header bar above it, so it reads as its own
+      # band of the chrome (more on a dark theme, where a step barely shows).
+      let hb = app.theme.tabBarBg
+      let light = (hb.r.int + hb.g.int + hb.b.int) > 3 * 128
+      let barBg = blend(hb, color(0, 0, 0), if light: 14 else: 30)
       fillRect(rect(0, y0, screen.width, crumbH), barBg)
-      fillRect(rect(0, y0 + crumbH - 1, screen.width, 1), app.theme.dividerColor)
       var cs: seq[Crumb]
       if app.filePath.len > 0 and not app.filePath.startsWith("*"):
         cs = pathCrumbs(app.filePath, getHomeDir())
@@ -1974,24 +1985,24 @@ proc main() =
       for pos in app.ed.headingPathAtTop():
         cs.add Crumb(kind: ckHeading, text: headingTitle(app.ed.lineTextAt(pos)), pos: pos)
       let pad = 5
-      let measure = proc(t: string): int = measureText(uiFont, t).w
+      let measure = proc(t: string): int = measureText(crumbFont, t).w
       cs = fitCrumbs(cs, screen.width - 24, measure, pad)
       let sepW = measure(Sep)
-      let ty = y0 + (crumbH - 1 - uiLineH) div 2
+      let ty = y0 + (crumbH - crumbLineH) div 2
       let dim = blend(barBg, app.theme.chipFg, 62)       # folders: a step back
       let sepFg = blend(barBg, app.theme.chipFg, 40)
       var x = 12
       for i, c in cs:
         if i > 0:
-          discard drawText(uiFont, x, ty, Sep, sepFg, barBg)
+          discard drawText(crumbFont, x, ty, Sep, sepFg, barBg)
           x += sepW
-        let r = rect(x, y0 + 3, measure(c.text) + 2 * pad, crumbH - 7)
+        let r = rect(x, y0 + 2, measure(c.text) + 2 * pad, crumbH - 4)
         let hover = c.kind != ckGap and lastMouse.y >= y0 and lastMouse.y < y0 + crumbH and
                     lastMouse.x >= r.x and lastMouse.x < r.x + r.w
-        let bg = if hover: app.theme.chipBg else: barBg
+        let bg = if hover: blend(barBg, app.theme.chipFg, 12) else: barBg
         if hover: fillRounded(r, 6, bg)
         let fg = if c.kind in {ckFile, ckHeading}: app.theme.chipFg else: dim
-        discard drawText(uiFont, x + pad, ty, c.text, fg, bg)
+        discard drawText(crumbFont, x + pad, ty, c.text, fg, bg)
         crumbRects.add (r, c)
         x += r.w
 

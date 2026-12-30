@@ -54,7 +54,8 @@ sessions or terminals*.
   ~~ › D › O › P › 2024-VETSA › 2025-CLPM…217.org › Methods › Models~: the
   folders, the file, and the org / Markdown headings the top of the view is
   under. Click a heading to go to it, the file for its top, a folder to open
-  a file from it. A narrow window shortens it from the outside in. ~M-x
+  a file from it. Above the first heading it hides and the status bar names
+  the file. A narrow window shortens it from the outside in. ~M-x
   toggle-breadcrumbs~ hides it (remembered), and the status bar names the
   file again.
 - *Inline figures*: whole-line image links render right in the buffer, Emacs
