@@ -50,10 +50,13 @@ sessions or terminals*.
   faces, ~#+caption~ a touch larger, and ~[[target][label]]~ links show just the
   label. Click (or ~C-c C-o~) follows a link — ~[[file:…]]~ to a text/source
   file opens it in the editor, URLs and other files hand off to the system.
-- *Sticky headings*: scrolled into a long section of an org or Markdown file,
-  the headings it sits under stay pinned at the top (~* Methods~ › ~** Models~),
-  up to three, outermost first. Click one to jump to it; ~M-x
-  toggle-sticky-headings~ turns them off (remembered across restarts).
+- *Breadcrumbs*: a thin strip under the header bar says where you are --
+  ~~ › D › O › P › 2024-VETSA › 2025-CLPM…217.org › Methods › Models~: the
+  folders, the file, and the org / Markdown headings the top of the view is
+  under. Click a heading to go to it, the file for its top, a folder to open
+  a file from it. A narrow window shortens it from the outside in. ~M-x
+  toggle-breadcrumbs~ hides it (remembered), and the status bar names the
+  file again.
 - *Inline figures*: whole-line image links render right in the buffer, Emacs
   org-mode style — ~[[file:fig.png]]~ or ~![](fig.png)~. Shown at the image's
   own dimensions by default; size a figure with a preceding ~#+ATTR_ORG: :width

@@ -9,6 +9,7 @@
 import uirelays
 import uirelays/layout
 import wkbcore
+import wkbcrumbs          # the breadcrumb strip under the header bar
 import wkbconfig           # the built-in defaults; the user's own is config.nim
 import wkbextensions
 import wkbagent           # agent verbs: symbols, find-symbol, check, build, nim-run ...
@@ -1067,8 +1068,8 @@ proc main() =
       applyThemeByName(app, gState["theme"])
     if gState.hasKey("bufferTabs"):         # restore whether buffer tabs were on
       gBufferTabs = gState["bufferTabs"] == "true"
-    if gState.hasKey("stickyHeadings"):    # restore whether headings stay pinned
-      gStickyHeadings = gState["stickyHeadings"] == "true"
+    if gState.hasKey("breadcrumbs"):       # restore whether the strip shows
+      gBreadcrumbs = gState["breadcrumbs"] == "true"
     if gState.hasKey("toolbar"):           # restore whether the top bar shows
       gToolbar = gState["toolbar"] == "true"
     if gState.hasKey("fontSize"):          # restore the last font size
@@ -1099,6 +1100,7 @@ proc main() =
     layPlain = parseLayout(layoutPlainStr(paneSessionH))
     laySrc   = parseLayout(layoutSrcStr(paneSessionH, paneRightW, paneObjectsH))
   var toolbarMenuOpen = false             # the header [☰] menu is showing
+  var crumbRects: seq[tuple[r: Rect; c: Crumb]]   # the strip's crumbs, last drawn
   var toolbarMenuX = 0                    # its right edge (menu grows left from here)
   var barDrag = initBarDrag()             # the bar's empty space: drag / double-click
   var ctrl = startControl()              # control socket for `wkbenchless ctl` / agents
@@ -1357,8 +1359,11 @@ proc main() =
     let toolbarH = if gToolbar or gHeaderBar: headerHeight(uiLineH) else: 0
     if toolbarH == 0: toolbarMenuOpen = false      # its [☰] menu goes with it
     if menuActive: toolbarMenuOpen = false         # the menus are in the menu bar
-    var cells = resolve(lay, screen.width, screen.height - toolbarH, lineH)
-    for _, c in cells.mpairs: c.y += toolbarH   # push panes below the header bar
+    # The breadcrumb strip: a thin band of chrome under the header bar naming
+    # the file and the headings the view is in (wkbcrumbs).
+    let crumbH = if gBreadcrumbs: uiLineH + 8 else: 0
+    var cells = resolve(lay, screen.width, screen.height - toolbarH - crumbH, lineH)
+    for _, c in cells.mpairs: c.y += toolbarH + crumbH   # panes below the bars
 
     # --- header toolbar: chips that run commands, plus a [☰] menu -----------
     const tbBtns = [("Open", "open-file"), ("Save", "save"),
@@ -1465,6 +1470,20 @@ proc main() =
           if it.part in {hpTab, hpTabClose}: closeTab(app, it.idx)
         buildHeader()                         # a tab may have gone, or the buffer changed
       if chromeHit: consumed = true
+    if e.kind == MouseDownEvent and not consumed and crumbH > 0 and
+       e.y >= toolbarH and e.y < toolbarH + crumbH:
+      consumed = true                       # the strip is chrome: never the text's
+      if e.button == LeftButton:
+        for (r, c) in crumbRects:
+          if e.x >= r.x and e.x < r.x + r.w:
+            case c.kind
+            of ckHeading: app.ed.goToHeading(c.pos); app.focus = "editor"
+            of ckFile: app.ed.goToHeading(0); app.focus = "editor"
+            of ckRoot, ckFolder:            # a folder: open a file from it
+              app.paletteDir = c.target
+              openPalette(app, pmFiles)
+            of ckGap: discard
+            break
 
     # --- find/replace panel: its toggles, fields and buttons -----------------
     if app.searchActive and e.kind == MouseDownEvent and e.button == LeftButton and
@@ -1661,7 +1680,6 @@ proc main() =
                 else: ""
         let want = gReadingMargins.getOrDefault(ext, 0)
         app.ed.readingMargin = min(want, max(0, (editorRect.w - 240) div 2))  # keep >=240px of text
-      app.ed.stickyHeadings = gStickyHeadings
       let act = app.ed.draw(evFor("editor"), editorRect, focused = app.focus == "editor" and not overlay)
       if act.kind == ctrlClick:              # Ctrl+click: an org link opens it,
         app.ed.gotoPos(act.pos)              # a [cite:@key] jumps to its BibTeX
@@ -1904,9 +1922,12 @@ proc main() =
           fillRect(rect(cx - dx, cy + dy, dx * 2, 1), circleColor)
       let gap = 14
       var rx = sr.x + sr.w - circleW - 8   # the right edge of the next item
-      for item in [langLabel(app), "spc: " & $app.ed.tabSize,
-                   (if app.filePath.len > 0: shortPath(app.filePath, getHomeDir())
-                    else: "*scratch*") & (if app.ed.changed: " [+]" else: "")]:
+      # The path lives in the breadcrumb strip when it is on.
+      let where = if crumbH > 0: (if app.ed.changed: "[+]" else: "")
+                  else: (if app.filePath.len > 0: shortPath(app.filePath, getHomeDir())
+                         else: "*scratch*") & (if app.ed.changed: " [+]" else: "")
+      for item in [langLabel(app), "spc: " & $app.ed.tabSize, where]:
+        if item.len == 0: continue
         let w = measureText(uiFont, item).w
         discard drawText(uiFont, rx - w, ty, item, statusFg, statusBg)
         rx -= w + gap
@@ -1938,6 +1959,42 @@ proc main() =
     if app.paletteActive:
       drawPalette(app, editorRect, lineH)
 
+    # --- the breadcrumb strip, under the header bar ---------------------------
+    crumbRects.setLen 0
+    if crumbH > 0:
+      let y0 = toolbarH
+      let barBg = app.theme.tabBarBg
+      fillRect(rect(0, y0, screen.width, crumbH), barBg)
+      fillRect(rect(0, y0 + crumbH - 1, screen.width, 1), app.theme.dividerColor)
+      var cs: seq[Crumb]
+      if app.filePath.len > 0 and not app.filePath.startsWith("*"):
+        cs = pathCrumbs(app.filePath, getHomeDir())
+      else:
+        cs = @[Crumb(kind: ckFile, text: (if app.filePath.len > 0: app.filePath else: "*scratch*"))]
+      for pos in app.ed.headingPathAtTop():
+        cs.add Crumb(kind: ckHeading, text: headingTitle(app.ed.lineTextAt(pos)), pos: pos)
+      let pad = 5
+      let measure = proc(t: string): int = measureText(uiFont, t).w
+      cs = fitCrumbs(cs, screen.width - 24, measure, pad)
+      let sepW = measure(Sep)
+      let ty = y0 + (crumbH - 1 - uiLineH) div 2
+      let dim = blend(barBg, app.theme.chipFg, 62)       # folders: a step back
+      let sepFg = blend(barBg, app.theme.chipFg, 40)
+      var x = 12
+      for i, c in cs:
+        if i > 0:
+          discard drawText(uiFont, x, ty, Sep, sepFg, barBg)
+          x += sepW
+        let r = rect(x, y0 + 3, measure(c.text) + 2 * pad, crumbH - 7)
+        let hover = c.kind != ckGap and lastMouse.y >= y0 and lastMouse.y < y0 + crumbH and
+                    lastMouse.x >= r.x and lastMouse.x < r.x + r.w
+        let bg = if hover: app.theme.chipBg else: barBg
+        if hover: fillRounded(r, 6, bg)
+        let fg = if c.kind in {ckFile, ckHeading}: app.theme.chipFg else: dim
+        discard drawText(uiFont, x + pad, ty, c.text, fg, bg)
+        crumbRects.add (r, c)
+        x += r.w
+
     # --- the header bar (drawn above the panes) + its [☰] menu ---------------
     # Flat buttons that light up under the pointer, pill tabs (the current
     # one filled, a close × on it and on the one hovered), round window
@@ -1945,7 +2002,8 @@ proc main() =
     if toolbarH > 0:
       let barBg = app.theme.tabBarBg
       fillRect(rect(0, 0, screen.width, toolbarH), barBg)
-      fillRect(rect(0, toolbarH - 1, screen.width, 1), app.theme.dividerColor)
+      if crumbH == 0:                       # (else the strip below ends the chrome)
+        fillRect(rect(0, toolbarH - 1, screen.width, 1), app.theme.dividerColor)
       let hot = if lastMouse.y >= 0 and lastMouse.y < toolbarH:
                   header.hitHeader(lastMouse.x, lastMouse.y)
                 else: HeaderItem(part: hpNone)

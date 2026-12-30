@@ -166,6 +166,7 @@ type
     # src-edit (org-edit-special / tangle): the buffer temporarily *becomes* the
     # extracted code; on exit it is spliced/detangled back into the org doc.
     editMode*: EditMode
+    editLang*, editSession*: string       ## the block's (C-e): where Ctrl+Enter sends
     orgSaved*: seq[string]                ## the org document, by line
     orgFilePath*: string
     orgDiskBase*: DiskVersion             ## the org file's diskBase, during src-edit
@@ -1000,6 +1001,7 @@ proc openFile*(app: var App; path: string) =
   var ed = createSynEdit(app.font)
   when defined(wkbMatter): wkbmatter.install(ed)
   ed.theme = app.ed.theme      # inherit the active theme so new buffers match
+  ed.srcBlockBg = app.ed.srcBlockBg   # (kept apart from it: else the default's dark band)
   ed.bigFont = app.bigFont
   ed.headingFonts = app.headingFonts
   ed.setEmphasisFonts(app.ed.boldFont, app.ed.italicFont,
@@ -1043,6 +1045,7 @@ proc showInfoBuffer*(app: var App; name, text: string) =
     var ed = createSynEdit(app.font)
     when defined(wkbMatter): wkbmatter.install(ed)
     ed.theme = app.ed.theme
+    ed.srcBlockBg = app.ed.srcBlockBg
     ed.showLineNumbers = false
     ed.bigFont = app.bigFont
     ed.headingFonts = app.headingFonts
@@ -1386,8 +1389,11 @@ proc codeComplete(code: string): bool =
 proc findBlockAt(app: App; cur: int): tuple[b, e: int; header: string]
 proc headerLangSession(app: App; header: string): (string, string)
 
-proc runTarget(app: var App): tuple[lang, session: string; stopAt: int; ok: bool] =
+proc runTarget*(app: var App): tuple[lang, session: string; stopAt: int; ok: bool] =
   ## Where Ctrl+Enter sends, and how far a multi-line statement may be gathered:
+  ##   0. editing a block on its own (C-e / src-edit) -> the block's language
+  ##      and session: the edit buffer is a plain file, so rule 2 would send
+  ##      it to the language's `default` session instead;
   ##   1. inside a `#+begin_src <lang> :session` block / Rmd chunk -> that block's
   ##      language and session (gathering bounded to the block body);
   ##   2. otherwise a plain file whose own language has a registered REPL
@@ -1395,6 +1401,9 @@ proc runTarget(app: var App): tuple[lang, session: string; stopAt: int; ok: bool
   ##   3. otherwise the current live session, if any.
   ## `ok` is false when none apply (e.g. prose with no session).
   result.stopAt = app.ed.getLineCount()
+  if app.editMode != emNone and gRepls.hasKey(app.editLang):          # 0.
+    return (app.editLang, (if app.editSession.len > 0: app.editSession else: "default"),
+            app.ed.getLineCount(), true)
   let blk = findBlockAt(app, app.ed.currentLine)
   if blk.b >= 0:                                   # 1. in a src block
     let (l, s) = headerLangSession(app, blk.header)
@@ -2937,14 +2946,16 @@ proc toggleSrcEdit*(app: var App) =
   if app.srcEdit: refreshObjects(app)
   app.msg = "src-edit: " & (if app.srcEdit: "on" else: "off")
 
-var gStickyHeadings* = true  ## pin the org / Markdown headings above the top line
-registerOption("gStickyHeadings", gStickyHeadings)
+var gBreadcrumbs* = true  ## the strip under the header bar: file and headings
+registerOption("gBreadcrumbs", gBreadcrumbs)
 
-proc toggleStickyHeadings*(app: var App) =
-  ## Pin (or stop pinning) the headings the top of the view sits under.
-  gStickyHeadings = not gStickyHeadings
-  setState("stickyHeadings", $gStickyHeadings)   # remember across restarts
-  app.msg = "sticky headings: " & (if gStickyHeadings: "on" else: "off")
+proc toggleBreadcrumbs*(app: var App) =
+  ## Show (or hide) the breadcrumb strip under the header bar: the file's
+  ## folders, the file and the headings the top of the view is under. Hidden,
+  ## the status bar names the file instead.
+  gBreadcrumbs = not gBreadcrumbs
+  setState("breadcrumbs", $gBreadcrumbs)   # remember across restarts
+  app.msg = "breadcrumbs: " & (if gBreadcrumbs: "on" else: "off")
 
 proc toggleBufferTabs*(app: var App) =
   ## Show/hide a tab per open buffer in the top toolbar.
@@ -3119,6 +3130,7 @@ proc srcEditEnter(app: var App; sessionWide: bool) =
   app.ed.setText(text)
   app.docLang = lang.toLowerAscii
   app.curLang = lang.toLowerAscii; app.curSession = sess
+  app.editLang = lang.toLowerAscii; app.editSession = sess
   app.editMode = if sessionWide: emSession else: emBlock
   app.srcEdit = true
   refreshObjects(app)
@@ -4707,7 +4719,7 @@ proc registerBuiltins*() =
   defcommand("ghost-accept", "Accept the inline (ghost-text) completion", ghostAccept)
   defcommand("ghost-dismiss", "Dismiss the inline (ghost-text) completion", ghostDismiss)
   defcommand("toggle-src-edit", "Toggle objects/help (src-edit)", toggleSrcEdit)
-  defcommand("toggle-sticky-headings", "Pin the headings above the top line of the view", toggleStickyHeadings)
+  defcommand("toggle-breadcrumbs", "Show the file and the headings in a strip under the header bar", toggleBreadcrumbs)
   defcommand("toggle-buffer-tabs", "Show/hide buffer tabs in the toolbar", toggleBufferTabs)
   defcommand("toggle-header-bar", "Window: header bar or the system title bar (next start)", toggleHeaderBar)
   defcommand("toggle-toolbar", "Show/hide the top bar (icons, tabs, menu) for a minimal window", toggleToolbar)

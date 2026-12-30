@@ -75,11 +75,8 @@ proc drawGhostText(s: SynEdit; endX: int) =
       discard drawText(s.font, gx, gy, s.ghostText, s.theme.lineNumColor, s.theme.bg)
 
 # ---------------------------------------------------------------------------
-# Sticky headings: the headings the top of the view sits under stay pinned
-# above it, outermost first, so a long section still says where it is.
-# ---------------------------------------------------------------------------
-
-const MaxStickyRows = 3
+# The headings the top of the view sits under, for the breadcrumb strip the
+# host draws under its header bar (it names the file there too).
 
 proc prevLineStart(s: SynEdit; p: int): int =
   ## Where the line before the one starting at `p` begins (`p` > 0).
@@ -88,9 +85,13 @@ proc prevLineStart(s: SynEdit; p: int): int =
 
 proc enclosingHeadings(s: SynEdit; top: int): seq[int] =
   ## Line starts of the headings that enclose the line starting at `top`,
-  ## outermost first -- each a level above the next. The line itself, if it
-  ## is a heading, is not among them: it is on screen already.
+  ## outermost first -- each a level above the next -- the line itself
+  ## included when it is a heading.
   var need = high(int)
+  let own = headingLevel(s, top)
+  if own > 0:
+    result.add top
+    need = own
   var p = top
   while p > 0 and need > 1:
     p = s.prevLineStart(p)
@@ -99,88 +100,25 @@ proc enclosingHeadings(s: SynEdit; top: int): seq[int] =
       result.insert(p, 0)
       need = lv
 
-proc lineAfter(s: SynEdit; p: int; n: int): int =
-  ## The start of the line `n` lines below the one starting at `p`.
-  result = p
-  for _ in 1 .. n:
-    while result < s.len and s[result] != '\L': inc result
-    if result >= s.len: return
-    inc result
-
-proc stickyHeadingsAt(s: var SynEdit; top: int): seq[int] =
-  ## The pinned headings for a view whose first line starts at `top`. They
-  ## cover the rows they are drawn over, so what they name is the section
-  ## of the first line still showing below them. Cached per view position
-  ## and edit: the walk up the buffer is not something to repeat each frame.
+proc headingPathAtTop*(s: var SynEdit): seq[int] =
+  ## The headings (line starts, outermost first) the first line of the view
+  ## sits under, in an org / Markdown buffer. Cached per view position and
+  ## edit: the walk up the buffer is not something to repeat each frame.
+  if s.lang notin {langOrg, langMarkdown}: return @[]
+  let top = s.firstLineOffset.int
   if s.stickyKey == (top, s.version): return s.stickyPath
-  var path = s.enclosingHeadings(top)
-  for _ in 1 .. 3:                     # settles in a step or two
-    let shown = min(path.len, MaxStickyRows)
-    let next = s.enclosingHeadings(s.lineAfter(top, shown))
-    if next == path: break
-    path = next
-  if path.len > MaxStickyRows: path = path[^MaxStickyRows .. ^1]   # innermost
   s.stickyKey = (top, s.version)
-  s.stickyPath = path
-  path
+  s.stickyPath = s.enclosingHeadings(top)
+  s.stickyPath
 
-proc clickStickyHeading(s: var SynEdit; area: Rect) =
-  ## A click on a pinned heading goes to it: the caret to its start and the
-  ## heading to the top of the view. Checked before the pass, which would
-  ## otherwise hand the click to the text hidden underneath.
-  if s.clicks == 0 or s.stickyRows.len == 0 or s.stickyArea != area: return
-  if s.mouseX < area.x or s.mouseX >= area.x + area.w: return
-  for r in s.stickyRows:
-    if s.mouseY >= r.y and s.mouseY < r.y + r.h:
-      s.cursor = r.pos.Natural
-      s.setCurrentLine()
-      s.clicks = 0
-      s.selected = (-1, -1)
-      s.mouseDragging = false
-      s.cursorMoved()
-      s.setFirstLine(s.currentLine.int)
-      s.stickyRows.setLen 0
-      return
+proc lineTextAt*(s: SynEdit; pos: int): string =
+  ## The text of the line starting at `pos`.
+  var e = pos
+  while e < s.len and s[e] != '\L': inc e
+  for k in pos ..< e: result.add s[k]
 
-proc drawStickyHeadings(s: var SynEdit; area: Rect;
-                        edgeX, baseX, fullEndX, py: int) =
-  ## Draw the pinned headings over the top rows, each as the row it is, and
-  ## a rule under them. Rows that would cover the caret are left out.
-  s.stickyRows.setLen 0
-  s.stickyArea = area
-  if not s.stickyHeadings or s.lang notin {langOrg, langMarkdown} or
-     s.firstLineOffset == 0:
-    return
-  let path = s.stickyHeadingsAt(s.firstLineOffset.int)
-  if path.len == 0: return
-  let caretY = if s.cursorDim.h > 0: s.cursorDim.y else: high(int)
-  let savedFont = s.font
-  let savedDim = s.cursorDim
-  let savedClicks = s.clicks
-  s.clicks = 0
-  let top = area.y + py
-  let lineH = max(1, fontLineSkip(s.font))
-  proc rowEdge(y: int): int =
-    ## The overlay ends on a text row's edge: no half-hidden row peeks out.
-    top + (y - top + lineH - 1) div lineH * lineH
-  var y = top
-  for pos in path:
-    let f = s.rowFont(pos)
-    let h = fontLineSkip(f)
-    if rowEdge(y + h) > caretY or y + h > area.y + area.h - h: break
-    fillRect(rect(area.x, y, edgeX - area.x + 1, h), s.theme.bg)
-    var d = rect(baseX, y, fullEndX, y + h)
-    s.applyReadingMargin(pos, d, baseX, fullEndX)
-    s.font = f
-    discard s.drawTextLine(pos, d, blink = false)
-    s.font = savedFont
-    s.stickyRows.add (y, h, pos)
-    inc y, h
-  s.cursorDim = savedDim
-  s.clicks = savedClicks
-  if s.stickyRows.len > 0:
-    let bottom = rowEdge(y)
-    if py > 0: fillRect(rect(area.x, area.y, edgeX - area.x + 1, py), s.theme.bg)
-    if bottom > y: fillRect(rect(area.x, y, edgeX - area.x + 1, bottom - y), s.theme.bg)
-    s.stickyRows[^1].h += bottom - y          # the gap clicks as the last heading
-    fillRect(rect(area.x, bottom - 1, edgeX - area.x + 1, 1), s.theme.lineNumColor)
+proc goToHeading*(s: var SynEdit; pos: int) =
+  ## The caret to the line starting at `pos`, and that line to the top.
+  s.gotoPos(pos)
+  s.setFirstLine(s.currentLine.int)
+

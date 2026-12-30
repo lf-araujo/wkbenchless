@@ -203,58 +203,35 @@ block org_modern_glyphs:
   check "a source block keeps its markup",
     "#+begin_src r- not a list* x#+end_src" in joined(r)
 
-block sticky_headings:
-  # The headings the top line sits under stay pinned over the first rows,
-  # outermost first; a click on one goes there.
+block heading_path:
+  # The headings the top of the view is under, for the breadcrumb strip,
+  # outermost first; the top line itself when it is one; going to one.
   var text = "#+title: T\n* Intro\n"
   for i in 0 ..< 5: text.add "intro " & $i & "\n"
   text.add "* Methods\n** Sample\nsample\n** Models\n*** Cholesky\n"
   for i in 0 ..< 60: text.add "body " & $i & "\n"
   let area = rect(0, 0, 400, 600)
-  proc frame(s: var SynEdit; cursor = false): seq[Run] =
-    runs.setLen 0
-    render(s, area, cursor)
-    runs
   var s = createSynEdit(Font(1))
   s.bigFont = Font(2)
   s.lang = langOrg
   s.setText(text)
-  s.stickyHeadings = true
   render(s, area, false)
+  check "at the top: no heading yet", s.headingPathAtTop().len == 0
   let bodyTop = s.getLineCount() - 40            # "body 21": deep in Cholesky
   s.scrollTo(bodyTop)
-  var r = s.frame()
-  proc yOf(r: seq[Run]; needle: string): int =
-    result = -1
-    for x in r:
-      if needle in x.text: return x.y
-  let (ym, yd, yc) = (r.yOf("Methods"), r.yOf("Models"), r.yOf("Cholesky"))
-  check "the path is pinned, outermost first",
-    ym >= 0 and ym < yd and yd < yc and yc < 100
-  check "a sibling section that closed is not in the path", r.yOf("Sample") < 0
-  check "the first section is not in the path", "Intro" notin joined(r)
-  s.stickyHeadings = false
-  check "off: nothing pinned", "Methods" notin joined(s.frame())
-  s.stickyHeadings = true
-  # The caret on the top row: the headings would cover it, so they stand aside.
-  s.gotoLine(bodyTop + 1, 0)
-  s.scrollTo(bodyTop)
-  r = s.frame(cursor = true)
-  check "a caret under the overlay is not covered", "Methods" notin joined(r)
-  # A click on the pinned "Models" row: caret to that heading, heading on top.
-  s.gotoLine(s.getLineCount() - 2, 0)
-  s.scrollTo(bodyTop)
-  r = s.frame(cursor = true)
-  var modelsY = -1
-  for x in r:
-    if "Models" in x.text: modelsY = x.y
-  check "Models is pinned before the click", modelsY >= 0
-  if modelsY >= 0:
-    discard s.draw(Event(kind: MouseDownEvent, x: 100, y: modelsY + 2, clicks: 1,
-                         button: LeftButton), area, focused = true)
-    check "a click on a pinned heading goes to it",
-      s.getLineText(s.currentLine) == "** Models"
-    check "and puts it at the top of the view", s.firstLine == s.currentLine
+  render(s, area, false)
+  let path = s.headingPathAtTop()
+  check "the path, outermost first",
+    path.mapIt(s.lineTextAt(it)) == @["* Methods", "** Models", "*** Cholesky"]
+  check "a closed sibling section is not in it", "** Sample" notin path.mapIt(s.lineTextAt(it))
+  s.goToHeading(path[1])
+  render(s, area, true)
+  check "going to a heading: the caret there", s.getLineText(s.currentLine) == "** Models"
+  check "and the heading at the top", s.firstLine == s.currentLine
+  check "a heading at the top is in its own path",
+    s.headingPathAtTop().mapIt(s.lineTextAt(it)) == @["* Methods", "** Models"]
+  s.lang = langNim
+  check "not org / Markdown: none", s.headingPathAtTop().len == 0
 
 block bash_tokenizer:
   let area = rect(0, 0, 600, 600)

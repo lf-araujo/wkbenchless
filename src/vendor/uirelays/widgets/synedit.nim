@@ -288,11 +288,8 @@ type
     flags*: set[RenderFlag]
     showLineNumbers*: bool
     readingMargin*: int             ## px side margin for prose lines; code blocks & tables stay full width
-    stickyHeadings*: bool           ## pin the headings enclosing the top line (org / Markdown)
     stickyKey: tuple[top, version: int]  ## what `stickyPath` was worked out for
-    stickyPath: seq[int]            ## line starts of those headings, outermost first
-    stickyArea: Rect                ## where they were last drawn, and their rows,
-    stickyRows: seq[tuple[y, h, pos: int]]  ## so a click on one goes to it
+    stickyPath: seq[int]            ## headings enclosing the top line, outermost first
     cursorVisible: bool
     lastBlinkTick: int
     cursorDim: tuple[x, y, h: int]
@@ -3700,7 +3697,6 @@ proc renderPass(s: var SynEdit; area: Rect; showCursor: bool) =
     s.mouseX = max(s.mouseX, dim.x)
     s.mouseY = max(s.mouseY, dim.y)
 
-  s.clickStickyHeading(area)
   s.syncFirstLine()
   var renderLine = s.firstLine
   var i = s.firstLineOffset.int
@@ -3848,7 +3844,6 @@ proc renderPass(s: var SynEdit; area: Rect; showCursor: bool) =
                     else: s.theme.scrollBarColor
     fillRect(finalGrip, gripColor)
 
-  s.drawStickyHeadings(area, edgeX, baseX, fullEndX, py)
   s.drawGhostText(endX)
 
   restoreState()
