@@ -119,7 +119,7 @@ jobs:
             tests="$tests test_async_session test_nimcache test_nativeconfig test_ssh_reconnect
                    test_pandoc_ast test_pkgmeta test_pkgmgr test_ptysize
                    test_synedit_render test_vmconfig test_vterm test_wkbmatter
-                   test_agenda test_nim_engines test_delegate"
+                   test_agenda test_nim_engines test_delegate test_dispatch_watch"
           fi
           failed=""
           for t in $tests; do

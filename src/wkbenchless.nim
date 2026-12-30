@@ -911,6 +911,8 @@ proc main() =
       quit(delegateReport(params[1 .. ^1]))
     if params.len > 0 and params[0] == "dispatch-report":   # last step of an agenda dispatch
       quit(dispatchReport(params[1 .. ^1]))
+    if params.len > 0 and params[0] == "dispatch-watch":    # tees and watches an agenda run
+      quit(dispatchWatch(params[1 .. ^1]))
     if asCtl:
       when defined(windows):
         # A GUI-subsystem exe has no console; attach the parent terminal's so

@@ -6,8 +6,29 @@ answers questions. Work only inside the packet's worktree. Your tokens are
 free; Claude's (`wkbenchless ctl delegate`) are paid -- use Claude for the hard
 part only, and give it a brief, not a repository.
 
+## 0. Where you are
+
+- Your working directory is the packet's worktree: a full checkout of the
+  repository on its own branch. Read and edit files there, with relative
+  paths. The `repo:` path is the user's own checkout: never `cd` into it,
+  never build or edit there.
+- You run in a sandbox. Writing anywhere outside the worktree and /tmp
+  fails ("Permission denied", "Read-only file system") ON PURPOSE. Do not
+  investigate it (no lsattr, strace, mount, sudo, chmod): move the work
+  into the worktree instead.
+- Build caches go to `$XDG_CACHE_HOME` (set for you, inside the worktree);
+  Nim's default cache follows it. Never delete caches in the home folder.
+- Use `wkbenchless` from PATH for `ctl` verbs; ignore any `wkbenchless`
+  binary inside the repository (it may be for another OS).
+- The run is watched: if you repeat the same failing step, or run past the
+  time limit, it is stopped and reported as blocked. When the same error
+  comes back twice, delegate (section 3) instead of trying a third time.
+
 ## 1. Orient (briefly)
 
+- The packet's `body:` is the item's description: what to do and how to
+  tell it is done. If it is empty or plainly not about the item, work from
+  the title, and say so in the SUMMARY.
 - Read the item's file around its line, then only the code the item is about
   (`wkbenchless ctl find-symbol` / `references` / `symbols` locate Nim code
   without reading whole files).

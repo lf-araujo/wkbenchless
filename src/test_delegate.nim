@@ -85,11 +85,21 @@ block dispatchHelpers:
                         body: body, root: "/r", worktree: "/r/.wkb-agents/one-1",
                         branch: "agenda/one-1", check: "make test", budget: 0.25)
   let p = dispatchPacket(it)
-  doAssert "task-agenda-item.md" in p and "file:     /r/a.org:1" in p
+  doAssert "file:     /r/a.org:1" in p
+  doAssert "-------- instructions --------" in p and "## 0. Where you are" in p,
+    "the instructions travel in the packet: the sandbox cannot read ~/.agents"
+  doAssert "never cd, build or edit there" in p and "$XDG_CACHE_HOME = /r/.wkb-agents/one-1/.agent-cache" in p
+  doAssert "limit:    40 minutes" in dispatchPacket(it) and "limit:    5 minutes" in dispatchPacket(it, 5)
   doAssert "check:    make test\n" in p                         # 3code reads it here
   doAssert "wkbenchless ctl delegate --check 'make test' < brief.md" in p
   doAssert checkUsable("make test") and not checkUsable("a) b") and not checkUsable("a\nb")
   doAssert "at most $0.25" in p and "  Body text." in p
+  var bare = it
+  bare.body = ""
+  doAssert "body: (none -- the title is all there is)" in dispatchPacket(bare)
+  var dflt = it
+  dflt.defaultCheck = true
+  doAssert "make test   (the project's default; the item names none)" in dispatchPacket(dflt)
   var free = it
   free.budget = 0
   doAssert "no turn or dollar cap" in dispatchPacket(free)
@@ -97,10 +107,12 @@ block dispatchHelpers:
                           "/r/.wkb-agents/log.org")
   doAssert sc.startsWith("( cd '/r'") and sc.endsWith("\n)")
   doAssert "'/bin/3code' -x --no-sandbox -m 'm.x' \"$(cat '/c/p')\" < /dev/null" in sc
-  doAssert "< /dev/null 2>&1 | tee '/r/.wkb-agents/one-1.log'" in sc
+  doAssert "< /dev/null 2>&1 & echo $! > \"$pf\"; wait $!; } | '/bin/wkb' dispatch-watch \"$pf\" '/r/.wkb-agents/one-1.log' 40" in sc, sc
+  doAssert "export XDG_CACHE_HOME='/r/.wkb-agents/one-1/.agent-cache'" in sc
+  doAssert "'/.agent-cache/'" in sc                          # kept out of git status
   let si = dispatchScript("/bin/wkb", "/bin/3code", "", it, "/c/p", "/r/.wkb-agents/one-1.log",
                           "/r/.wkb-agents/log.org", interactive = true)
-  doAssert "'/bin/3code' -x --no-sandbox -i \"$(cat '/c/p')\" 2>&1 | tee" in si, si
+  doAssert "'/bin/3code' -x --no-sandbox -i \"$(cat '/c/p')\" <&0 2>&1 &" in si, si
   doAssert "< /dev/null" notin si and ":q or Ctrl-D" in si
   doAssert "worktree add -q -b 'agenda/one-1' '/r/.wkb-agents/one-1' HEAD" in sc
 
@@ -130,6 +142,67 @@ block agentStatus:
   doAssert e.startsWith("* REVIEW one\n:PROPERTIES:\n:ITEM: [[file:/r/a.org::1]]\n")
   doAssert ":DELEGATED: 0b7c-1\n" in e and "[2026-12-09 Wed 10:14] fixed it\n" in e
   doAssert "#+begin_example\n M a.nim\n#+end_example\n" in e
+
+block headingPartsAndRewrite:
+  let org = @["* TODO fix it  :x:", "SCHEDULED: <2026-12-04 Thu>", ":PROPERTIES:",
+              ":BUDGET: 1", ":CHECK: make test", ":END:", "", "First line.", "  - a point", "",
+              "Last line.", "", "** sub", "under the sub"]
+  let p = headingParts(org, 0)
+  doAssert p.check == "make test" and p.checkAt == 4 and p.drawer == (2, 5)
+  doAssert p.metaEnd == 6 and p.descA == 7 and p.descB == 11 and p.bodyEnd == 12
+  doAssert descLines(org, p) == @["First line.", "  - a point", "", "Last line."]
+  # unchanged when nothing is set
+  doAssert rewriteHeading(org, 0, "", @[], 4, false, false, false) == org
+  # a new check replaces the old in the drawer; the rest stays
+  var r = rewriteHeading(org, 0, "nim check x.nim", @[], 4, false, true, false)
+  doAssert r[4] == ":CHECK: nim check x.nim" and r.len == org.len
+  # emptied: out of the drawer (the drawer keeps BUDGET)
+  r = rewriteHeading(org, 0, "", @[], 4, false, true, false)
+  doAssert ":CHECK:" notin r.join("\n") and ":BUDGET: 1" in r and r.len == org.len - 1
+  # a new description, the blank line and sub-heading kept
+  r = rewriteHeading(org, 0, "", @["Only this."], 4, false, false, true)
+  doAssert r[6 .. ^1] == @["", "Only this.", "", "** sub", "under the sub"], $r
+  # shown 2 of 4: the 2 not shown are kept after the new text
+  r = rewriteHeading(org, 0, "", @["New."], 2, false, false, true)
+  doAssert r[7 .. 10] == @["New.", "", "Last line.", ""], $r
+  # no drawer, no description: both made
+  let bare = @["* TODO bare", "* TODO next"]
+  r = rewriteHeading(bare, 0, "make", @["Do the thing."], 0, false, true, true)
+  doAssert r == @["* TODO bare", ":PROPERTIES:", ":CHECK: make", ":END:", "Do the thing.",
+                  "* TODO next"], $r
+  # Markdown: a bare :CHECK: line; one already there is replaced
+  r = rewriteHeading(@["## TODO md", "text"], 0, "make", @[], 1, true, true, false)
+  doAssert r == @["## TODO md", ":CHECK: make", "text"], $r
+  r = rewriteHeading(r, 0, "make all", @[], 1, true, true, false)
+  doAssert r == @["## TODO md", ":CHECK: make all", "text"], $r
+  # a :CHECK: inside the description moves up when the description is edited
+  let inside = @["* TODO t", "Some text.", ":CHECK: make", "more"]
+  doAssert headingParts(inside, 0).check == "make"
+  doAssert descLines(inside, headingParts(inside, 0)) == @["Some text.", "more"]
+  r = rewriteHeading(inside, 0, "", @["Text."], 2, false, false, true)
+  doAssert r == @["* TODO t", ":PROPERTIES:", ":CHECK: make", ":END:", "Text."], $r
+  echo "heading parts ok"
+
+block defaultCheckOf:
+  let d = getTempDir() / "wkb-default-check"
+  removeDir(d); createDir(d / "src")
+  doAssert defaultCheck(d) == ""
+  writeFile(d / "proj.nimble", "")
+  doAssert defaultCheck(d) == ""
+  writeFile(d / "src" / "proj.nim", "")
+  doAssert defaultCheck(d) == "nim check --hints:off src/proj.nim"
+  removeDir(d)
+  echo "default check ok"
+
+block loopCount:
+  var seen: seq[float]
+  doAssert not countLoops(seen, "SYSTEM: Loop detected: you are repeating", 100.0)
+  doAssert not countLoops(seen, "  Loop detected (a redraw of the same line)", 101.0)
+  doAssert seen.len == 1, "redraws within the gap count once"
+  doAssert not countLoops(seen, "Loop detected", 125.0)
+  doAssert not countLoops(seen, "nothing", 200.0)
+  doAssert countLoops(seen, "Loop detected", 150.0)
+  echo "loop count ok"
 
 echo "delegate ok"
 

@@ -78,19 +78,52 @@ Built by code from the =AgendaItem= the scanner already has (file, line,
 keyword, priority, title, tags, dates, =code=) plus the heading's body:
 
 #+begin_example
-AGENDA ITEM  (follow skill task-agenda-item.md)
+AGENDA ITEM -- follow the instructions below, then do the item.
 item:     ** TODO [#B] Header bar: double-click does not maximize :ui:
-file:     src/wkbenchless.nim:1388          (repo root: /home/.../wkbenchless)
+file:     /home/.../wkbenchless/README.org:42
 worktree: /home/.../wkbenchless/.wkb-agents/header-bar-double-click
+          (you are here: read, edit, build and test only here)
+repo:     /home/.../wkbenchless
+          (the user's own checkout: never cd, build or edit there)
 branch:   agenda/header-bar-double-click
 check:    nim c -r --hints:off src/test_headerbar.nim
-budget:   claude: no turn or dollar cap (the subscription), 1 resume
-body:
+cache:    $XDG_CACHE_HOME = <worktree>/.agent-cache
+limit:    40 minutes; a run that keeps repeating a failing step is stopped
+delegate: wkbenchless ctl delegate --check '...' < brief.md   (Claude, ...)
+body (the item's description):
   <the heading's text, up to the next heading, at most ~60 lines>
+
+-------- instructions --------
+<task-agenda-item.md>
 #+end_example
 
-The repo's =3CODE.md= / =CLAUDE.md= are read by the agents themselves, so
-the packet does not repeat them.
+The instructions travel in the packet: the sandbox lets the agent read the
+repository and the toolchains, not the home folder where a skill file would
+live (the first runs spent their opening steps hunting for it). The repo's
+=3CODE.md= / =CLAUDE.md= are read by the agents themselves.
+
+Without a =:CHECK:=, a Nim project's default is =nim check= on its main
+module (=src/<name>.nim=, the name from its =.nimble=). The run's build
+caches go to =<worktree>/.agent-cache= (=XDG_CACHE_HOME=): the sandbox
+keeps =~/.cache= read-only, and Nim's default cache follows the variable.
+
+** The watchdog
+
+The run's output goes through =wkbenchless dispatch-watch=, which copies it
+to the session tab and the run log, and stops 3code -- and the builds it
+started -- after three loop warnings (20 s apart), or past
+=gDispatchMinutes= (40) in a batch; an interactive run, someone at the
+keyboard, has no time limit. A stopped run ends its log with
+=STATUS: blocked= and the reason, which =dispatch-report= records.
+
+** Writing items an agent can do
+
+The first runs went wrong on the item, not the model: one-line TODOs whose
+"body" was the README text around them, and no check. The agenda shows each
+item's check (a slot to fill in, in a repository) and description, and they
+can be edited there: saving the agenda writes them back to the headings
+(=:CHECK:= into the property drawer). The dispatch dry run marks items with
+no =:CHECK:=, no description, or a long one.
 
 Per-item overrides are heading properties:
 
@@ -107,8 +140,9 @@ properties or a log: it uses the defaults, and its log goes to
 
 * The 3code skill: =task-agenda-item.md=
 
-Installed to =~/.config/3code/skills/=. Short, imperative, no choices left
-open. Draft:
+Built into the editor (=docs/3code/task-agenda-item.md=, read at compile
+time) and sent in every packet; =~/.config/wkbenchless/task-agenda-item.md=
+replaces it if present. Short, imperative, no choices left open. Draft:
 
 #+begin_example
 # Working an agenda item
@@ -256,7 +290,7 @@ Phase 1 took in part of phases 2 and 3 on request ("delegate all"):
 | M-x =agenda-dispatch= (heading at point) | =src/wkbdispatch.nim=                  |
 | M-x =agenda-dispatch-all= (dry run, then again to queue) | =src/wkbdispatch.nim=  |
 | =wkbenchless delegate-report= / =dispatch-report= (job tails) | =src/wkbdelegate.nim= |
-| the 3code skill                          | =docs/3code/task-agenda-item.md=, copied to =~/.config/3code/skills/= |
+| the 3code skill                          | =docs/3code/task-agenda-item.md=, built in and sent in the packet |
 | tests                                    | =src/test_delegate.nim=                |
 
 - *Sandbox* (decided 2026-12-11). 3code and Claude run inside =3code sandbox

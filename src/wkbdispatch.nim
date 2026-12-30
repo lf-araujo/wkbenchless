@@ -35,6 +35,10 @@ var
   gConfirmDir = ""             ## M-x agenda-dispatch-all: the dry run to confirm
   gLastAgentSession = ""       ## the session the last queued item went to
   gConfirmAt = 0.0
+  gDispatchMinutes* = DefaultDispatchMinutes
+    ## minutes an agenda-dispatch-all run may take before the watchdog stops it
+
+registerOption("gDispatchMinutes", gDispatchMinutes)
 
 proc findTool(name: string; fallbacks: openArray[string]): string =
   ## The editor may be started from a desktop launcher without ~/.local/bin
@@ -210,11 +214,29 @@ proc prepareItem(file: string; line: int; title: string; o: DispatchOpts;
                     check: o.check, budget: o.budget)
   let c = bodyProperty(body, "CHECK")
   if checkUsable(c): it.check = c
+  if it.check.len == 0:
+    it.check = defaultCheck(root)
+    it.defaultCheck = it.check.len > 0
+  it.descLen = descLines(ls, headingParts(ls, line - 1)).len
   let b = bodyProperty(body, "BUDGET")
   if b.len > 0:
     try: it.budget = max(parseFloat(b.strip(chars = {'$', ' '})), 0.0)
     except ValueError: discard
   ""
+
+proc limitFor(interactive: bool): int =
+  ## Minutes a run may take: none when someone is at its tab to stop it.
+  if interactive: 0 else: max(gDispatchMinutes, 0)
+
+proc itemNotes*(it: DispatchItem): string =
+  ## What may make an item hard for 3code, for the dry run: no check, no
+  ## description, or a long one that may not be about the item.
+  var notes: seq[string]
+  if it.check.len == 0: notes.add "no :CHECK:"
+  elif it.defaultCheck: notes.add "no :CHECK: (default: " & it.check & ")"
+  if it.descLen == 0: notes.add "no description: 3code has only the title"
+  elif it.descLen > 30: notes.add "a " & $it.descLen & "-line description: is all of it about this item?"
+  if notes.len > 0: "  (" & notes.join("; ") & ")" else: ""
 
 proc queueItem(app: var App; it: DispatchItem; batch, model: string;
                interactive = false): string =
@@ -228,14 +250,14 @@ proc queueItem(app: var App; it: DispatchItem; batch, model: string;
   let slug = it.worktree.extractFilename
   try:
     createDir(pdir)
-    writeFile(pdir / slug & ".packet", dispatchPacket(it))
+    writeFile(pdir / slug & ".packet", dispatchPacket(it, limitFor(interactive)))
   except CatchableError: return "  skip  " & it.title & "  (cannot write its packet)"
   let agents = it.root / AgentsDir
   let script = dispatchScript(getAppFilename(), threecode, model, it,
                               pdir / slug & ".packet", agents / slug & ".log",
                               agents / "log.org",
                               threecodeSandbox(threecode, it.root, it.worktree),
-                              interactive)
+                              interactive, limitFor(interactive))
   let session = "agent-" & it.root.extractFilename
   let id = submitEval(app, "bash", session, script)
   if id == 0: return "  skip  " & it.title & "  (no bash session could start)"
@@ -269,7 +291,7 @@ proc dispatchOne(app: var App; file: string; line: int; o: DispatchOpts): string
   if why.len > 0: return "dispatch: " & a.title & " -- " & why
   if o.dryRun:
     return "dispatch (dry run): would queue\n  " & a.title & "  -> " & it.branch &
-           "\npacket:\n" & dispatchPacket(it)
+           itemNotes(it) & "\npacket:\n" & dispatchPacket(it, limitFor(o.interactive))
   let batch = newBatch(capOf(it.budget, o.batchBudget))
   "dispatch: 1 item, budget " & capText(it.budget) & "\n" &
     queueItem(app, it, batch, o.model, o.interactive)
@@ -303,7 +325,8 @@ proc dispatchAll(app: var App; dir: string; o: DispatchOpts): string =
            (if cap > 0: "at most " & money(cap) & " in all" else: "with no dollar cap (the subscription)") &
            (if o.dryRun: " -- dry run, nothing queued" else: "") & "\n"
   if o.dryRun:
-    for it in ready: result.add "  would queue  " & it.title & "  -> " & it.branch & "\n"
+    for it in ready:
+      result.add "  would queue  " & it.title & "  -> " & it.branch & itemNotes(it) & "\n"
   else:
     let batch = newBatch(o.batchBudget)
     for it in ready: result.add queueItem(app, it, batch, o.model) & "\n"

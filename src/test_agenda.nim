@@ -160,8 +160,78 @@ Body text.
   for it in items:                                          # the same value dispatch uses
     doAssert it.check == bodyProperty(headingBody(text, it.line), "CHECK"), it.title
   let txt = agendaText(d, items)
-  doAssert "   check: nim c -r tests/t.nim && FASTSEM_NO_GPU=1 build/t\n" in txt, txt
-  doAssert "   check: make test (all)  (not passed to 3code: one line, no ')')" in txt, txt
+  doAssert "   check: ~nim c -r tests/t.nim && FASTSEM_NO_GPU=1 build/t~\n" in txt, txt
+  doAssert "   check: ~make test (all)~  (not passed to 3code: one line, no ')')" in txt, txt
   doAssert checkUsable(items[0].check) and not checkUsable(items[1].check)
   removeDir(d)
   echo "agenda checks ok"
+
+# Descriptions in the agenda, and edits made there written back on save.
+block editsInTheAgenda:
+  let d = getTempDir() / "wkb-agenda-edit"
+  removeDir(d); createDir(d)
+  let org = """#+TITLE: Notes
+* TODO Fix the parser  :gpu:
+SCHEDULED: <2026-12-04 Thu>
+:PROPERTIES:
+:CHECK: make test
+:END:
+It fails on empty input.
+  - see parse.nim
+
+* TODO Bare item
+* DONE Closed one
+* TODO Long one
+""" & (block:
+    var t = ""
+    for i in 1 .. MaxDescShown + 5: t.add "line " & $i & "\n"
+    t)
+  writeFile(d / "notes.org", org)
+  writeFile(d / "plan.md", "# Plan\n## TODO Port it\nPort the thing.\n")
+  var items = scanAgenda(d)
+  doAssert items.mapIt(it.title) == @["Fix the parser", "Bare item", "Long one", "Port it"], $items.mapIt(it.title)
+  doAssert items[0].desc == @["It fails on empty input.", "  - see parse.nim"], $items[0].desc
+  doAssert items[1].desc.len == 0 and items[2].desc.len == MaxDescShown and items[2].more == 5
+  let txt = agendaText(d, items, repo = true)
+  doAssert "   SCHEDULED: <2026-12-04 Thu>\n   check: ~make test~\n   It fails on empty input.\n     - see parse.nim\n" in txt, txt
+  doAssert "Bare item]]\n   check: \n" in txt, "a slot to fill in, in a repository"
+  doAssert "   \xE2\x80\xA6 5 more lines in the file\n" in txt
+  doAssert agendaText(d, items, repo = false).count("check:") == 1, "outside a repository: only real checks"
+  # unedited: no changes
+  doAssert agendaChanges(items, parseAgendaEdits(txt)).len == 0
+  # edit: a check for the bare item, a new description for the parser, the
+  # long one's first line, and the Markdown item's check
+  var ed = txt.replace("Bare item]]\n   check: \n", "Bare item]]\n   check: nim check src/x.nim\n   Make it bare no more.\n")
+  ed = ed.replace("   It fails on empty input.\n     - see parse.nim\n", "   It fails on empty input and on a lone comma.\n")
+  ed = ed.replace("   line 1\n", "   first line\n")
+  ed = ed.replace("Port it]]\n   check: \n", "Port it]]\n   check: make port\n")
+  let changes = agendaChanges(items, parseAgendaEdits(ed))
+  doAssert changes.len == 4, $changes.len
+  doAssert writeAgendaChanges(changes) == "agenda: wrote 4 items back to 2 files"
+  let after = readFile(d / "notes.org")
+  doAssert "* TODO Fix the parser  :gpu:\nSCHEDULED: <2026-12-04 Thu>\n:PROPERTIES:\n:CHECK: make test\n:END:\nIt fails on empty input and on a lone comma.\n\n* TODO Bare item\n:PROPERTIES:\n:CHECK: nim check src/x.nim\n:END:\nMake it bare no more.\n* DONE Closed one\n" in after, after
+  doAssert "* TODO Long one\nfirst line\nline 2\n" in after and "line 25\n" in after, "the lines not shown are kept"
+  doAssert readFile(d / "plan.md") == "# Plan\n## TODO Port it\n:CHECK: make port\nPort the thing.\n", readFile(d / "plan.md")
+  # what dispatch now reads
+  let t2 = readFile(d / "notes.org")
+  doAssert bodyProperty(headingBody(t2, 9), "CHECK") == "nim check src/x.nim"
+  # rescanned, the agenda shows the edits and has no changes of its own
+  items = scanAgenda(d)
+  let txt2 = agendaText(d, items, repo = true)
+  doAssert "   check: ~nim check src/x.nim~\n   Make it bare no more.\n" in txt2
+  doAssert agendaChanges(items, parseAgendaEdits(txt2)).len == 0
+  # the file changed under the agenda: nothing is written, the user is told
+  let stale = items
+  writeFile(d / "notes.org", readFile(d / "notes.org").replace("* TODO Bare item", "* TODO Renamed item"))
+  let before = readFile(d / "notes.org")
+  let ed2 = agendaText(d, stale, repo = true).replace("   Make it bare no more.\n", "   Changed.\n").
+            replace("   check: ~make port~\n", "   check: make port2\n")
+  var raised = false
+  try: discard writeAgendaChanges(agendaChanges(stale, parseAgendaEdits(ed2)))
+  except IOError as e:
+    raised = true
+    doAssert "moved in notes.org" in e.msg, e.msg
+  doAssert raised and readFile(d / "notes.org") == before
+  doAssert "make port\n" in readFile(d / "plan.md"), "all or nothing: plan.md untouched too"
+  removeDir(d)
+  echo "agenda edits ok"

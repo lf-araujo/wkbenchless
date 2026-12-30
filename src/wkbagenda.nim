@@ -39,6 +39,9 @@ type
     scheduled*, deadline*: string
     check*: string            ## the heading's :CHECK: (what dispatch hands 3code)
     code*: bool               ## a `TODO` comment in code, not a headline
+    headline*: string         ## the heading line as written (to find it on a save)
+    desc*: seq[string]        ## its description, up to MaxDescShown lines
+    more*: int                ## description lines past those
 
 # -- parsing ---------------------------------------------------------------------
 
@@ -227,14 +230,13 @@ proc scanHeadlines(path, text: string; items: var seq[AgendaItem]) =
       let t = lines[k].strip()
       if t.startsWith("*") or t.startsWith("#"): break
       notePlanning(t, it)
-    # :CHECK: exactly as dispatch reads it: bodyProperty over headingBody.
-    var k = i + 1
-    while k < lines.len and k <= i + BodyLines and
-          not isHeading(lines[k]):
-      let t = lines[k].strip()
-      if t.toUpperAscii.startsWith(":CHECK:"):
-        it.check = t[7 .. ^1].strip(); break
-      inc k
+    # :CHECK: exactly as dispatch reads it, and the description under it.
+    let p = headingParts(lines, i)
+    it.check = p.check
+    it.headline = ln
+    let d = descLines(lines, p)
+    it.desc = d[0 ..< min(d.len, MaxDescShown)]
+    it.more = d.len - it.desc.len
     items.add it
 
 proc scanComments(path, text: string; items: var seq[AgendaItem]) =
@@ -273,6 +275,13 @@ proc scanRepo*(root: string; excludes: seq[string] = @[]): seq[AgendaItem] =
 
 # -- the buffer ----------------------------------------------------------------------
 
+const
+  Indent = "   "
+  CheckKey = "check:"
+  CheckNote = "  (not passed to 3code: one line, no ')')"
+  MoreMark = "\xE2\x80\xA6"                    # …
+  MoreTail = " more lines in the file"
+
 proc agendaText*(dir: string; items: seq[AgendaItem]; repo = false): string =
   ## The agenda as org: a heading per file (a link to it), an entry per item
   ## (a link to its line), planning dates under it. `repo`: `dir` is a git
@@ -291,7 +300,8 @@ proc agendaText*(dir: string; items: seq[AgendaItem]; repo = false): string =
     result.add $items.len & " open item" & (if items.len == 1: "" else: "s") &
       " in " & $files & " file" & (if files == 1: "" else: "s") & where &
       shown & "=.\n"
-  result.add "Ctrl+click an entry to open it; M-x agenda to refresh, " &
+  result.add "Ctrl+click an entry to open it; edit a check or description and " &
+    "save to write it back; M-x agenda to refresh, " &
     (if repo: "M-x agenda-projects for the project folder.\n"
      else: "M-x agenda-repo for a repository's.\n")
   last = ""
@@ -310,9 +320,130 @@ proc agendaText*(dir: string; items: seq[AgendaItem]; repo = false): string =
     if it.deadline.len > 0: plan.add "DEADLINE: " & it.deadline
     if it.scheduled.len > 0: plan.add "SCHEDULED: " & it.scheduled
     if plan.len > 0: result.add "   " & plan.join("  ") & "\n"
-    if it.check.len > 0:
-      result.add "   check: " & it.check &
-        (if checkUsable(it.check): "" else: "  (not passed to 3code: one line, no ')')") & "\n"
+    if it.code: continue
+    # The check (in a repository, a slot to fill in) and the description:
+    # edit them here and save, and they are written back to the item.
+    if repo or it.check.len > 0:
+      result.add "   " & CheckKey & " " & (if it.check.len > 0: "~" & it.check & "~" else: "") &
+        (if it.check.len == 0 or checkUsable(it.check): "" else: CheckNote) & "\n"
+    for d in it.desc: result.add (if d.strip().len == 0: "" else: Indent & d) & "\n"
+    if it.more > 0: result.add Indent & MoreMark & " " & $it.more & MoreTail & "\n"
+
+proc agendaEntryTarget*(line: string): tuple[file: string; line: int] =
+  ## The file and line an agenda entry links to (`** TODO [[file:F::N][...]]`);
+  ## ("", 0) when the line is not one.
+  let a = line.find("[[file:")
+  if a < 0: return ("", 0)
+  let close = line.find("]", a + 7)
+  if close < 0: return ("", 0)
+  let target = line[a + 7 ..< close]
+  let sep = target.rfind("::")
+  if sep < 0: return ("", 0)
+  let n = try: parseInt(target[sep + 2 .. ^1]) except ValueError: 0
+  if n < 1: return ("", 0)
+  (target[0 ..< sep], n)
+
+# -- edits made in the agenda, written back -------------------------------------
+
+type
+  AgendaEdit* = object
+    ## An entry of the agenda buffer as the user left it.
+    file*: string
+    line*: int
+    hasCheck*: bool             ## a `check:` line is there
+    check*: string
+    desc*: seq[string]
+  AgendaChange* = tuple[item: AgendaItem; edit: AgendaEdit; setCheck, setDesc: bool]
+
+proc unindent(ln: string): string =
+  if ln.startsWith(Indent): ln[Indent.len .. ^1] else: ln
+
+proc blankEnds(d: var seq[string]) =
+  while d.len > 0 and d[^1].strip().len == 0: d.setLen(d.len - 1)
+  while d.len > 0 and d[0].strip().len == 0: d.delete(0)
+
+proc parseAgendaEdits*(text: string): seq[AgendaEdit] =
+  ## Each entry's check and description, as the agenda buffer has them.
+  var bodies: seq[seq[string]]
+  var cur = -1
+  for ln in text.splitLines():
+    if isHeading(ln):
+      cur = -1
+      let (f, n) = agendaEntryTarget(ln)
+      if ln.startsWith("** ") and f.len > 0:
+        result.add AgendaEdit(file: f, line: n)
+        bodies.add @[]
+        cur = result.high
+    elif cur >= 0: bodies[cur].add ln
+  for i, e in result.mpairs:
+    let b = bodies[i]
+    var k = 0
+    while k < b.len and isPlanning(b[k].strip()): inc k
+    if k < b.len and b[k].strip().startsWith(CheckKey):
+      var c = b[k].strip()[CheckKey.len .. ^1].strip()
+      if c.endsWith(CheckNote.strip()): c = c[0 ..< c.len - CheckNote.strip().len].strip()
+      if c.len >= 2 and c[0] == '~' and c[^1] == '~': c = c[1 .. ^2].strip()   # shown as code
+      e.hasCheck = true
+      e.check = c
+      inc k
+    var d = b[k .. ^1]
+    blankEnds(d)
+    if d.len > 0 and d[^1].strip().startsWith(MoreMark) and d[^1].endsWith(MoreTail):
+      d.setLen(d.len - 1)
+      blankEnds(d)
+    for ln in d: e.desc.add (if ln.strip().len == 0: "" else: unindent(ln))
+
+proc agendaChanges*(shown: seq[AgendaItem]; edits: seq[AgendaEdit]): seq[AgendaChange] =
+  ## The entries whose check or description the user changed.
+  for e in edits:
+    for it in shown:
+      if it.code or it.file != e.file or it.line != e.line: continue
+      var was: seq[string]
+      for d in it.desc: was.add (if d.strip().len == 0: "" else: d)
+      let check = if e.hasCheck: e.check else: ""
+      let setCheck = check != it.check
+      let setDesc = e.desc != was
+      if setCheck or setDesc: result.add (it, e, setCheck, setDesc)
+      break
+
+proc writeAgendaChanges*(changes: seq[AgendaChange]): string =
+  ## Write the changes into their files: all of them, or -- when one item's
+  ## heading is no longer where the agenda found it -- none (raises IOError).
+  ## Returns what to tell the user.
+  var files: seq[string]
+  for c in changes:
+    if c.item.file notin files: files.add c.item.file
+  var outs: seq[tuple[path, text: string]]
+  for f in files:
+    let text = try: readFile(f)
+               except CatchableError: raise newException(IOError, "cannot read " & f)
+    let nl = if "\r\n" in text: "\r\n" else: "\n"
+    var lines = text.splitLines()
+    var at: seq[tuple[h: int; c: AgendaChange]]
+    for c in changes:
+      if c.item.file != f: continue
+      var h = c.item.line - 1
+      if h < 0 or h >= lines.len or lines[h] != c.item.headline:
+        var found: seq[int]
+        for k, ln in lines:
+          if ln == c.item.headline: found.add k
+        if found.len != 1:
+          raise newException(IOError, "\"" & c.item.title & "\" moved in " &
+            f.extractFilename & " since the agenda was made: M-x agenda to refresh")
+        h = found[0]
+      at.add (h, c)
+    at.sort(proc(a, b: tuple[h: int; c: AgendaChange]): int = cmp(b.h, a.h))
+    let markdown = f.splitFile.ext.toLowerAscii != ".org"
+    for x in at:       # bottom up: an edit leaves the lines above it in place
+      let e = x.c.edit
+      lines = rewriteHeading(lines, x.h, (if e.hasCheck: e.check else: ""), e.desc,
+                             x.c.item.desc.len, markdown, x.c.setCheck, x.c.setDesc)
+    outs.add (f, lines.join(nl))
+  for o in outs:
+    try: writeFile(o.path, o.text)
+    except CatchableError: raise newException(IOError, "cannot write " & o.path)
+  "agenda: wrote " & $changes.len & " item" & (if changes.len == 1: "" else: "s") &
+    " back to " & $files.len & " file" & (if files.len == 1: "" else: "s")
 
 type ScanJob = tuple[dir: string; repo: bool; excludes: seq[string]]
 
@@ -326,6 +457,8 @@ var
   shownDir: string                        # what the agenda buffer lists
   shownRepo: bool
   lastRepo: string                        # the last repository listed
+  shownItems: seq[AgendaItem]             # what the agenda buffer was made from
+  dropEdits: bool                         # M-x agenda twice: drop unsaved edits
   jobDir: string                          # what the running scan lists
   jobRepo: bool
 
@@ -357,20 +490,6 @@ proc agendaScope*(start, projects: string): tuple[dir: string; repo: bool] =
   if root.len > 0 and not inProjects: (root, true)
   elif projects.len > 0 and dirExists(projects): (projects, false)
   else: ("", false)
-
-proc agendaEntryTarget*(line: string): tuple[file: string; line: int] =
-  ## The file and line an agenda entry links to (`** TODO [[file:F::N][...]]`);
-  ## ("", 0) when the line is not one.
-  let a = line.find("[[file:")
-  if a < 0: return ("", 0)
-  let close = line.find("]", a + 7)
-  if close < 0: return ("", 0)
-  let target = line[a + 7 ..< close]
-  let sep = target.rfind("::")
-  if sep < 0: return ("", 0)
-  let n = try: parseInt(target[sep + 2 .. ^1]) except ValueError: 0
-  if n < 1: return ("", 0)
-  (target[0 ..< sep], n)
 
 proc agendaShownDir*(): string =
   ## The folder the agenda buffer lists ("" before the first agenda).
@@ -435,6 +554,10 @@ proc openAgenda*(app: var App) =
   ## M-x agenda: the agenda of where you are (see the module doc), made if
   ## needed, rescanned. From the agenda itself it refreshes what it lists.
   if app.filePath == AgendaBuffer and shownDir.len > 0:
+    if app.ed.changed and not dropEdits:
+      dropEdits = true
+      app.msg = "agenda: unsaved edits -- save to write them back, or M-x agenda again to drop them"
+      return
     startScan(app, shownDir, shownRepo); return
   let (dir, repo) = agendaScope(startDir(app), agendaDir())
   if dir.len == 0:
@@ -487,8 +610,44 @@ proc agendaTick*(app: var App): bool =
   if (jobDir, jobRepo) != (shownDir, shownRepo):   # switched while it ran
     startScan(app, shownDir, shownRepo)
     return false
+  let i = agendaIndex(app)
+  let edited = i >= 0 and (if i == app.curBuf: app.ed.changed else: app.buffers[i].ed.changed)
+  if edited and not dropEdits:
+    app.msg = "agenda: not refreshed -- it has unsaved edits: save them (written " &
+              "back to the items), or M-x agenda again to drop them"
+    dropEdits = true
+    return true
+  dropEdits = false
   setAgendaText(app, agendaText(jobDir, items, jobRepo))
+  shownItems = items
   app.msg = "agenda: " & $items.len & " open item" & (if items.len == 1: "" else: "s")
   true
 
 initLock(scanLock)
+
+proc saveAgenda(app: var App): string =
+  ## Saving the agenda buffer: the checks and descriptions edited in it go to
+  ## their items' files, then the agenda is made again (line numbers move).
+  let changes = agendaChanges(shownItems, parseAgendaEdits(app.ed.fullText()))
+  if changes.len == 0:
+    app.ed.markSaved()
+    return "agenda: nothing to write back (only checks and descriptions are)"
+  for c in changes:
+    for b in app.buffers:
+      if b.filePath == c.item.file and b.ed.changed:
+        raise newException(IOError, c.item.file.extractFilename &
+          " has unsaved edits in the editor: save or revert it first")
+  result = writeAgendaChanges(changes)
+  app.ed.markSaved()
+  app.diskBase = DiskVersion()
+  dropEdits = false
+  startScan(app, shownDir, shownRepo)
+
+registerFileBackend(FileBackend(name: "agenda",
+  owns: proc(path: string): bool = path == AgendaBuffer,
+  resolve: proc(path: string): string = path,
+  unsent: proc(path: string): bool = false,
+  load: proc(ed: var SynEdit; path: string): DiskVersion =
+    raise newException(IOError, "the agenda is made by M-x agenda, not read from a file"),
+  save: saveAgenda,
+  release: proc(app: var App) = discard))

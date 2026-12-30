@@ -1446,7 +1446,8 @@ proc saveCmd*(app: var App) =
   ## Save the buffer to its file. A buffer with no file asks for a path
   ## (as save-as does). If the file changed on disk since it was loaded, the
   ## first save only says so; save again to overwrite it.
-  if app.filePath.len > 1 and app.filePath[0] == '*' and app.filePath[^1] == '*':
+  if app.filePath.len > 1 and app.filePath[0] == '*' and app.filePath[^1] == '*' and
+     not hasBackend(app.filePath):      # (a view a backend owns saves its own way: *agenda*)
     app.msg = app.filePath & " is a view, not a file: nothing to save"
     return
   if hasBackend(app.filePath):
